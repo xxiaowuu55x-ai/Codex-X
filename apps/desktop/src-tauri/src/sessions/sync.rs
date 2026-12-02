@@ -1,10 +1,13 @@
 use super::backup::{create_provider_sync_backup, prune_provider_sync_backups};
-use super::catalog::{scan_catalog_internal_thread_ids, scan_catalog_sync, CatalogSyncScan};
+use super::catalog::{
+    scan_catalog_internal_thread_ids_on_set, scan_catalog_sync_on_set, CatalogSyncScan,
+};
 use super::directory_identity::session_directory_identities;
 use super::storage::{
     current_model_provider, discover_sqlite_databases, ensure_sqlite_discovery_writable,
-    inspect_provider_rollouts, list_session_previews_with_paths, rollout_internal_thread_ids,
-    scan_provider_rollouts, scan_sqlite_with_paths, validate_rollout_references, SqliteDiscovery,
+    inspect_provider_rollouts, list_session_previews_on_set, reclassify_sqlite_scan,
+    rollout_internal_thread_ids, scan_provider_rollouts, scan_sqlite_on_set,
+    validate_rollout_references, SqliteDbSet, SqliteDiscovery,
 };
 use super::transaction::{
     execute_provider_sync_mutation, mutation_error, prepare_sqlite_updates, rollback_mutation,
@@ -17,7 +20,7 @@ use crate::resolve_codex_dir;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn scan_failure_error(failures: &[String]) -> CodexxError {
     CodexxError::Config(
@@ -32,6 +35,7 @@ fn scan_legacy_index_warnings(
     codex_dir: &Path,
     target_provider: &str,
     discovery: &SqliteDiscovery,
+    db_set: &SqliteDbSet,
 ) -> Vec<String> {
     if discovery.active_paths.is_empty() {
         return Vec::new();
@@ -45,13 +49,39 @@ fn scan_legacy_index_warnings(
     if legacy_paths.is_empty() {
         return Vec::new();
     }
-    let failures = scan_sqlite_with_paths(&legacy_paths, &RolloutScan::default(), target_provider)
-        .map(|sqlite| validate_rollout_references(codex_dir, &sqlite.rollout_paths_by_thread_id))
-        .unwrap_or_else(|error| vec![error.to_string()]);
+    let failures = scan_sqlite_on_set(
+        db_set,
+        &legacy_paths,
+        &[],
+        &RolloutScan::default(),
+        target_provider,
+    )
+    .map(|(sqlite, _)| validate_rollout_references(codex_dir, &sqlite.rollout_paths_by_thread_id))
+    .unwrap_or_else(|error| vec![error.to_string()]);
     failures
         .into_iter()
         .map(|failure| format!("已忽略旧会话索引异常：{failure}"))
         .collect()
+}
+
+/// Distinct database paths one read-only [`SqliteDbSet`] must cover for a
+/// status scan or a sync scan: thread and catalog databases plus the
+/// session databases the preview list reads.
+fn sync_db_paths(discovery: &SqliteDiscovery) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for path in discovery
+        .thread_paths
+        .iter()
+        .chain(&discovery.catalog_paths)
+        .chain(&discovery.active_paths)
+        .chain(&discovery.session_paths)
+    {
+        if seen.insert(path.clone()) {
+            paths.push(path.clone());
+        }
+    }
+    paths
 }
 
 struct ProviderSyncScan {
@@ -69,23 +99,33 @@ fn scan_provider_sync_data(
     target_provider: &str,
     discovery: &SqliteDiscovery,
     stage_changes: bool,
+    db_set: &SqliteDbSet,
 ) -> Result<ProviderSyncScan> {
-    let active_unclassified = scan_sqlite_with_paths(
+    // One pass over every thread database, on the shared read-only
+    // connections in `db_set`, producing both the all-threads scan and
+    // the active-database scan. Previously the active databases were
+    // scanned three times here (unclassified, classified, and again as
+    // part of the thread paths) and the catalog opened them again.
+    let (sqlite_unclassified, active_unclassified) = scan_sqlite_on_set(
+        db_set,
+        &discovery.thread_paths,
         &discovery.active_paths,
         &RolloutScan::default(),
         target_provider,
     )?;
+    // The unclassified rollout paths feed the internal-thread detection;
+    // keep them: the classified scan below drops internal rollout paths.
+    let active_rollout_paths = active_unclassified.rollout_paths_by_thread_id.clone();
     let (mut internal_thread_ids, _classification_failures) =
-        rollout_internal_thread_ids(codex_dir, &active_unclassified.rollout_paths_by_thread_id);
-    internal_thread_ids.extend(scan_catalog_internal_thread_ids(&discovery.catalog_paths)?);
-    let classification = RolloutScan {
-        internal_thread_ids,
-        ..RolloutScan::default()
-    };
-    let active_sqlite =
-        scan_sqlite_with_paths(&discovery.active_paths, &classification, target_provider)?;
-    let mut sqlite =
-        scan_sqlite_with_paths(&discovery.thread_paths, &classification, target_provider)?;
+        rollout_internal_thread_ids(codex_dir, &active_rollout_paths);
+    internal_thread_ids.extend(scan_catalog_internal_thread_ids_on_set(
+        db_set,
+        &discovery.catalog_paths,
+    )?);
+    // Classify in memory instead of rescanning: see
+    // `reclassify_sqlite_scan` for why this matches a classified scan.
+    let active_sqlite = reclassify_sqlite_scan(active_unclassified, &internal_thread_ids);
+    let mut sqlite = reclassify_sqlite_scan(sqlite_unclassified, &internal_thread_ids);
     let mut syncable_thread_ids = sqlite.syncable_thread_ids.clone();
     let mut archived_thread_ids = sqlite.archived_thread_ids.clone();
     let mut subagent_thread_ids = sqlite.subagent_thread_ids.clone();
@@ -102,7 +142,7 @@ fn scan_provider_sync_data(
     }
     let mut excluded_thread_ids = archived_thread_ids.clone();
     excluded_thread_ids.extend(subagent_thread_ids.iter().cloned());
-    excluded_thread_ids.extend(classification.internal_thread_ids.iter().cloned());
+    excluded_thread_ids.extend(internal_thread_ids.iter().cloned());
     // Without an active authority, conflicting legacy classifications stay conservatively excluded.
     syncable_thread_ids.retain(|id| !excluded_thread_ids.contains(id));
     mismatched_thread_ids.retain(|id| syncable_thread_ids.contains(id));
@@ -120,7 +160,8 @@ fn scan_provider_sync_data(
         };
         validate_rollout_references(codex_dir, &authority.rollout_paths_by_thread_id)
     };
-    let legacy_index_warnings = scan_legacy_index_warnings(codex_dir, target_provider, discovery);
+    let legacy_index_warnings =
+        scan_legacy_index_warnings(codex_dir, target_provider, discovery, db_set);
     let scan_rollouts = if stage_changes {
         scan_provider_rollouts
     } else {
@@ -130,7 +171,7 @@ fn scan_provider_sync_data(
         codex_dir,
         target_provider,
         &excluded_thread_ids,
-        &active_unclassified.rollout_paths_by_thread_id,
+        &active_rollout_paths,
     )?;
     // Provider synchronization changes provider routing only; cwd remains independently managed.
     rollouts.cwd_by_thread_id.clear();
@@ -139,7 +180,7 @@ fn scan_provider_sync_data(
     excluded_thread_ids.extend(rollouts.internal_thread_ids.iter().cloned());
     rollouts
         .internal_thread_ids
-        .extend(classification.internal_thread_ids.iter().cloned());
+        .extend(internal_thread_ids.iter().cloned());
     sqlite
         .subagent_thread_ids
         .extend(rollouts.internal_thread_ids.iter().cloned());
@@ -152,7 +193,8 @@ fn scan_provider_sync_data(
     sqlite.mismatched_threads = sqlite.mismatched_thread_ids.len();
     syncable_thread_ids.extend(rollouts.thread_ids.iter().cloned());
     syncable_thread_ids.retain(|id| !excluded_thread_ids.contains(id));
-    let catalog = scan_catalog_sync(
+    let catalog = scan_catalog_sync_on_set(
+        db_set,
         &discovery.thread_paths,
         &discovery.catalog_paths,
         target_provider,
@@ -216,7 +258,17 @@ pub(super) fn session_sync_status_with_discovery(
     target: String,
     discovery: &SqliteDiscovery,
 ) -> Result<SessionSyncStatus> {
-    let scan = scan_provider_sync_data(codex_dir, &target, discovery, false)?;
+    let db_set = SqliteDbSet::open(&sync_db_paths(discovery), discovery);
+    session_sync_status_with_discovery_and_set(codex_dir, target, discovery, &db_set)
+}
+
+pub(super) fn session_sync_status_with_discovery_and_set(
+    codex_dir: &Path,
+    target: String,
+    discovery: &SqliteDiscovery,
+    db_set: &SqliteDbSet,
+) -> Result<SessionSyncStatus> {
+    let scan = scan_provider_sync_data(codex_dir, &target, discovery, false, db_set)?;
     let display_sqlite = if scan.active_sqlite.sqlite_dbs > 0 {
         &scan.active_sqlite
     } else {
@@ -228,7 +280,8 @@ pub(super) fn session_sync_status_with_discovery(
     } else {
         discovery.active_paths.clone()
     };
-    let (mut sessions, session_failures) = match list_session_previews_with_paths(
+    let (mut sessions, session_failures) = match list_session_previews_on_set(
+        db_set,
         &preview_paths,
         &scan.rollouts,
         &target,
@@ -381,8 +434,20 @@ where
     let _maintenance_lock = acquire_session_maintenance_lock(&codex_dir)?;
     let discovery = discover_sqlite_databases(&codex_dir);
     ensure_sqlite_discovery_writable(&discovery)?;
-    let initial_status =
-        session_sync_status_with_discovery(&codex_dir, target_provider.clone(), &discovery)?;
+    // One read-only connection set for the whole command: the initial
+    // status, the locked scan and the final recheck all read through it
+    // instead of reopening every database per phase. The connections are
+    // autocommit readers, so the final recheck still sees the committed
+    // mutation. (The write connections in `pending_sqlite` are separate;
+    // `prepare_sqlite_updates` no longer takes the write lock, so the
+    // scan below runs while Codex can still write.)
+    let db_set = SqliteDbSet::open(&sync_db_paths(&discovery), &discovery);
+    let initial_status = session_sync_status_with_discovery_and_set(
+        &codex_dir,
+        target_provider.clone(),
+        &discovery,
+        &db_set,
+    )?;
     if !initial_status.scan_complete {
         return Err(scan_failure_error(&initial_status.scan_failures));
     }
@@ -401,13 +466,14 @@ where
     hook(MutationPoint::BeforeSqliteLock)?;
     let mut pending_sqlite =
         prepare_sqlite_updates(&discovery.provider_update_paths(), &discovery.catalog_paths)?;
-    let scan = match scan_provider_sync_data(&codex_dir, &target_provider, &discovery, true) {
-        Ok(scan) => scan,
-        Err(error) => {
-            rollback_open_transactions(&mut pending_sqlite);
-            return Err(error);
-        }
-    };
+    let scan =
+        match scan_provider_sync_data(&codex_dir, &target_provider, &discovery, true, &db_set) {
+            Ok(scan) => scan,
+            Err(error) => {
+                rollback_open_transactions(&mut pending_sqlite);
+                return Err(error);
+            }
+        };
     if !scan.scan_failures.is_empty() {
         rollback_open_transactions(&mut pending_sqlite);
         return Err(scan_failure_error(&scan.scan_failures));
@@ -417,7 +483,12 @@ where
         && scan.catalog.total_updates() == 0
     {
         rollback_open_transactions(&mut pending_sqlite);
-        let status = session_sync_status_with_discovery(&codex_dir, target_provider, &discovery)?;
+        let status = session_sync_status_with_discovery_and_set(
+            &codex_dir,
+            target_provider,
+            &discovery,
+            &db_set,
+        )?;
         if !status.scan_complete {
             return Err(scan_failure_error(&status.scan_failures));
         }
@@ -473,25 +544,30 @@ where
         }
     };
 
-    let mut status = session_sync_status_with_discovery(&codex_dir, target_provider, &discovery)
-        .and_then(|status| {
-            if !status.scan_complete {
-                return Err(scan_failure_error(&status.scan_failures));
-            }
-            if status.needs_sync {
-                return Err(CodexxError::Config(
-                    "会话日志与索引仍不一致，未完成同步；请重新检查。".to_string(),
-                ));
-            }
-            Ok(status)
-        })
-        .map_err(|error| {
-            let recovery_errors = rollback_mutation(&journal, &mut pending_sqlite);
-            mutation_error(
-                CodexxError::Config(format!("同步后复查未通过，本轮同步未完成：{error}")),
-                recovery_errors,
-            )
-        })?;
+    let mut status = session_sync_status_with_discovery_and_set(
+        &codex_dir,
+        target_provider,
+        &discovery,
+        &db_set,
+    )
+    .and_then(|status| {
+        if !status.scan_complete {
+            return Err(scan_failure_error(&status.scan_failures));
+        }
+        if status.needs_sync {
+            return Err(CodexxError::Config(
+                "会话日志与索引仍不一致，未完成同步；请重新检查。".to_string(),
+            ));
+        }
+        Ok(status)
+    })
+    .map_err(|error| {
+        let recovery_errors = rollback_mutation(&journal, &mut pending_sqlite);
+        mutation_error(
+            CodexxError::Config(format!("同步后复查未通过，本轮同步未完成：{error}")),
+            recovery_errors,
+        )
+    })?;
     let prune_warning = prune_provider_sync_backups(&codex_dir).err();
     status.backup_dir = Some(backup.dir.display().to_string());
     if prune_warning.is_some() {

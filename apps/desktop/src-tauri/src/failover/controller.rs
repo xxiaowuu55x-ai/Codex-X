@@ -200,20 +200,29 @@ fn load_record(dir: &Path) -> Result<Record> {
             ..Record::default()
         });
     };
+    // One JSON parse, no clone: the old code parsed the text into a Value,
+    // cloned the whole tree, and parsed it a second time into a Record.
+    // A direct from_str::<Record> is not possible here: FailoverSettings
+    // flattens RoutingTuning, and serde's flatten handling fails on this
+    // shape when fed a streaming deserializer ("invalid type: map,
+    // expected f64"), while from_value works. Parsing once into a Value
+    // and moving it into from_value keeps a single parse and drops both
+    // the clone and the second parse.
     let raw: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| CodexxError::Config("路由设置无法读取，请检查应用数据备份".into()))?;
-    let mut record: Record = serde_json::from_value(raw.clone())
-        .map_err(|_| CodexxError::Config("路由设置格式不正确".into()))?;
-    if raw
+    let legacy_enabled = raw
         .get("settings")
         .and_then(|s| s.get("routerEnabled"))
         .is_none()
-    {
-        let enabled = raw
-            .get("settings")
-            .and_then(|s| s.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        .then(|| {
+            raw.get("settings")
+                .and_then(|s| s.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+    let mut record: Record = serde_json::from_value(raw)
+        .map_err(|_| CodexxError::Config("路由设置格式不正确".into()))?;
+    if let Some(enabled) = legacy_enabled {
         record.settings.router_enabled = enabled;
         record.settings.takeover_enabled = enabled;
         record.settings.auto_failover_enabled = enabled;
@@ -1748,11 +1757,74 @@ pub(crate) fn initialize() -> Result<()> {
     }
     Ok(())
 }
+/// Cheap stamp for a watcher scan, without parsing anything.
+/// The provider_failover table has no updated_at column, so the stamp is a
+/// hash of the stored record_json text: fetching the row is far cheaper
+/// than parsing it twice and re-reading/re-parsing config.toml plus
+/// rebuilding routes. A missing row hashes as None.
+fn record_fingerprint(conn: &rusqlite::Connection, dir: &Path) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let text = conn
+        .query_row(
+            "SELECT record_json FROM provider_failover WHERE codex_dir=?1",
+            [normalized_path_scope(dir)],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()??;
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Cheap stamp for config.toml: mtime + length, no read and no TOML parse.
+fn config_stamp(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let metadata = std::fs::metadata(crate::config_path(dir)).ok()?;
+    Some((
+        metadata
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        metadata.len(),
+    ))
+}
+
+/// Cheap stamp for the saved-provider tables, so the watcher still notices
+/// a provider being added/edited/deleted even though neither the failover
+/// record nor config.toml changed. One aggregate query over small tables.
+fn providers_stamp(conn: &rusqlite::Connection) -> (u64, Option<String>, u64, Option<String>) {
+    let providers = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(updated_at) FROM providers",
+            [],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .unwrap_or((0, None));
+    let selections = conn
+        .query_row(
+            "SELECT COUNT(*), MAX(updated_at) FROM active_provider_selections",
+            [],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .unwrap_or((0, None));
+    (providers.0, providers.1, selections.0, selections.1)
+}
+
 fn ensure_watcher() {
     static WATCHER: Once = Once::new();
     WATCHER.call_once(|| {
         std::thread::spawn(|| {
             let mut last_scan = Instant::now();
+            // Last fingerprints seen per directory; a scan whose stamps all
+            // match skips load_record + refresh_routes_locked entirely.
+            let mut fingerprints: HashMap<
+                PathBuf,
+                (
+                    Option<u64>,
+                    Option<(std::time::SystemTime, u64)>,
+                    (u64, Option<String>, u64, Option<String>),
+                ),
+            > = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_millis(200));
                 let Ok(mut runtimes) = lock_manager() else {
@@ -1773,13 +1845,36 @@ fn ensure_watcher() {
                 }
                 if last_scan.elapsed() >= Duration::from_secs(3) {
                     last_scan = Instant::now();
+                    fingerprints.retain(|dir, _| runtimes.contains_key(dir));
+                    let Ok(conn) = crate::app_db::open() else {
+                        continue;
+                    };
+                    let provider_stamp = providers_stamp(&conn);
                     for (dir, runtime) in runtimes.iter_mut() {
+                        let stamp = (
+                            record_fingerprint(&conn, dir),
+                            config_stamp(dir),
+                            provider_stamp.clone(),
+                        );
+                        if fingerprints.get(dir) == Some(&stamp) {
+                            continue;
+                        }
                         if let Ok(mut record) = load_record(dir) {
                             if let Err(error) = refresh_routes_locked(dir, &mut record, runtime) {
                                 record.message = Some(format!("路由配置需要检查：{error}"));
                                 let _ = save_record(dir, &record);
                             }
                         }
+                        // Re-stamp after the refresh: it may have saved a
+                        // new record, and the next scan must not redo it.
+                        fingerprints.insert(
+                            dir.clone(),
+                            (
+                                record_fingerprint(&conn, dir),
+                                config_stamp(dir),
+                                provider_stamp.clone(),
+                            ),
+                        );
                     }
                 }
             }

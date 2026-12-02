@@ -13,6 +13,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 // Irrelevant fields are discarded by serde without allocating their contents.
@@ -347,7 +349,55 @@ fn safe_rollout_path(codex_dir: &Path, session: &SessionPreview) -> Result<PathB
 
 const FIRST_MESSAGE_FILE_BYTES: u64 = 512 * 1024;
 const FIRST_MESSAGE_BATCH_BYTES: u64 = 8 * 1024 * 1024;
-const FIRST_MESSAGE_BATCH_FILES: usize = 64;
+
+/// Process-wide cache of decoded first user messages, keyed by the
+/// canonical rollout path and validated against the file's (length,
+/// mtime) stamp. The status, preview and sync paths all call
+/// `fill_first_user_messages` on every refresh, and without this cache
+/// every call reopened and re-decoded (including `.zst` decompression)
+/// the same rollout files. A cache entry is only reused when the stamp
+/// still matches, so an appended or rewritten rollout is re-read; a
+/// missing file never serves a stale entry.
+///
+/// Deliberately a memory cache, not a SQLite write: persisting from the
+/// read-only status/preview paths would write to Codex-owned databases,
+/// bump `PRAGMA data_version`, and interfere with the sync TOCTOU check.
+/// The stored `threads.first_user_message` column is still honoured
+/// first (sessions carrying it never reach this function).
+const FIRST_MESSAGE_CACHE_CAPACITY: usize = 512;
+
+struct FirstMessageCacheEntry {
+    len: u64,
+    mtime: SystemTime,
+    message: Option<String>,
+}
+
+static FIRST_MESSAGE_CACHE: LazyLock<Mutex<HashMap<PathBuf, FirstMessageCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn first_message_cache_get(path: &Path, len: u64, mtime: SystemTime) -> Option<Option<String>> {
+    let cache = FIRST_MESSAGE_CACHE.lock().ok()?;
+    cache
+        .get(path)
+        .filter(|entry| entry.len == len && entry.mtime == mtime)
+        .map(|entry| entry.message.clone())
+}
+
+fn first_message_cache_put(path: PathBuf, len: u64, mtime: SystemTime, message: Option<String>) {
+    if let Ok(mut cache) = FIRST_MESSAGE_CACHE.lock() {
+        if cache.len() >= FIRST_MESSAGE_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(
+            path,
+            FirstMessageCacheEntry {
+                len,
+                mtime,
+                message,
+            },
+        );
+    }
+}
 
 fn preview_reference_in_scope(roots: &[PathBuf], path: &Path) -> bool {
     use std::path::Component;
@@ -421,14 +471,15 @@ pub(super) fn fill_first_user_messages(codex_dir: &Path, sessions: &mut [Session
     if let Ok(canonical) = codex_dir.canonicalize() {
         roots.push(canonical);
     }
+    // No per-call file-count cap: sessions past the old 64-file limit
+    // must also get a first message. The 8 MiB decoded budget still
+    // bounds fresh decoding per call, but cache hits (which cost no
+    // decoding) are served for every session, even after the budget is
+    // spent, so the loop keeps scanning for hits instead of breaking.
     for session in sessions
         .iter_mut()
         .filter(|session| session.first_user_message.is_none())
-        .take(FIRST_MESSAGE_BATCH_FILES)
     {
-        if remaining == 0 {
-            break;
-        }
         let Some(raw) = session.rollout_path.as_deref() else {
             continue;
         };
@@ -440,18 +491,32 @@ pub(super) fn fill_first_user_messages(codex_dir: &Path, sessions: &mut [Session
         let Ok(path) = safe_rollout_path(codex_dir, session) else {
             continue;
         };
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let len = metadata.len();
+        let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some(cached) = first_message_cache_get(&path, len, mtime) {
+            session.first_user_message = cached;
+            continue;
+        }
+        if remaining == 0 {
+            continue;
+        }
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            continue;
-        }
         // Bound both compressed input and decoded output. An unavailable,
         // malformed or later first message leaves the metadata unknown.
         let Ok(reader) = decoded_rollout_reader(file.take(FIRST_MESSAGE_FILE_BYTES), &path) else {
             continue;
         };
-        session.first_user_message = read_initial_user_event(reader, &session.id, &mut remaining);
+        let message = read_initial_user_event(reader, &session.id, &mut remaining);
+        first_message_cache_put(path, len, mtime, message.clone());
+        session.first_user_message = message;
     }
 }
 
@@ -1004,6 +1069,72 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn first_message_fill_serves_more_than_sixty_four_sessions() {
+        let fixture = Fixture::new();
+        let mut ids = Vec::new();
+        for index in 0..70 {
+            let id = format!("session-{index:03}");
+            fixture.add(
+                &id,
+                "Title",
+                &[event("user", &format!("Prompt {index}"))],
+                false,
+            );
+            ids.push(id);
+        }
+        let (sessions, _) = super::super::storage::list_session_previews(
+            &fixture.codex,
+            &RolloutScan::default(),
+            "openai",
+            100,
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 70);
+        let by_id = sessions
+            .into_iter()
+            .map(|session| (session.id.clone(), session))
+            .collect::<HashMap<_, _>>();
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(
+                by_id[id].first_user_message.as_deref(),
+                Some(format!("Prompt {index}").as_str()),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_message_cache_invalidates_on_rollout_rewrite_and_missing_file() {
+        let fixture = Fixture::new();
+        let path = fixture.add("cached", "Title", &[event("user", "First prompt")], false);
+        let read_first = || {
+            super::super::storage::list_session_previews(
+                &fixture.codex,
+                &RolloutScan::default(),
+                "openai",
+                100,
+            )
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|session| session.id == "cached")
+            .unwrap()
+            .first_user_message
+        };
+        assert_eq!(read_first().as_deref(), Some("First prompt"));
+        // A rewrite with a different length must not serve the old entry.
+        fs::write(
+            &path,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cached\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Rewritten prompt\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(read_first().as_deref(), Some("Rewritten prompt"));
+        // A deleted file must not serve a stale cached entry.
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_first(), None);
     }
 
     #[test]

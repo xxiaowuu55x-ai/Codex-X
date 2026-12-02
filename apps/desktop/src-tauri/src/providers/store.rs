@@ -243,8 +243,11 @@ pub(crate) fn canonical_provider_base_url(input: &str) -> String {
         return String::new();
     }
 
-    if let Ok(parsed) = ureq::get(trimmed).request_url() {
-        let url = parsed.as_url();
+    // Formerly ureq::get(trimmed).request_url(). Both parse with the `url`
+    // crate, so reqwest::Url::parse is equivalent here: an absolute URL
+    // with a scheme is required, and anything else falls through to the
+    // plain fallback below, exactly as before.
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
         if let Some(host) = url.host_str() {
             let mut canonical = format!("{}://", url.scheme().to_ascii_lowercase());
             if !url.username().is_empty() {

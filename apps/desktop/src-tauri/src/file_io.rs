@@ -182,6 +182,22 @@ fn create_atomic_temp(path: &Path, tmp: &Path, private: bool) -> Result<fs::File
     options.open(tmp).map_err(|error| io_err(tmp, error))
 }
 
+/// fsync the parent directory so the rename itself survives a crash or
+/// power loss, not just the file contents (which are synced before the
+/// rename). Unix-only: std has no portable directory-sync API, and Windows
+/// renames are already atomic at the OS level.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
+
 fn atomic_write_with_privacy_and_check<F>(
     path: &Path,
     bytes: &[u8],
@@ -202,13 +218,19 @@ where
         Local::now().timestamp_nanos_opt().unwrap_or_default(),
         WRITE_COUNTER.fetch_add(1, Ordering::Relaxed),
     ));
-    let result = (|| {
+    let result = (|| -> Result<()> {
         let mut file = create_atomic_temp(path, &tmp, private)?;
         file.write_all(bytes).map_err(|e| io_err(&tmp, e))?;
         file.sync_all().map_err(|e| io_err(&tmp, e))?;
         drop(file);
         pre_commit()?;
-        fs::rename(&tmp, path).map_err(|e| io_err(path, e))
+        fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+        // The rename is already committed at this point, so a directory-sync
+        // failure must not be reported as a failed write (callers would then
+        // believe the new content was not written). Best effort: in the
+        // normal case the directory entry is durable.
+        sync_parent_dir(path);
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

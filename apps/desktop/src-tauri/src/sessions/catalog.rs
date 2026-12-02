@@ -1,9 +1,10 @@
 use super::storage::{
-    source_text_is_subagent, sqlite_subagent_thread_ids, thread_source_is_internal,
+    source_text_is_subagent, sqlite_subagent_thread_ids, thread_source_is_internal, SqliteDbSet,
+    SqliteDiscovery,
 };
 use crate::error::{CodexxError, Result};
 use crate::sqlite_utils::{sqlite_has_table, table_column_set};
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,15 +125,28 @@ pub(super) fn catalog_internal_thread_ids(
 }
 
 pub(super) fn scan_catalog_internal_thread_ids(paths: &[PathBuf]) -> Result<HashSet<String>> {
+    let discovery = SqliteDiscovery::default();
+    let set = SqliteDbSet::open(paths, &discovery);
+    scan_catalog_internal_thread_ids_on_set(&set, paths)
+}
+
+pub(super) fn scan_catalog_internal_thread_ids_on_set(
+    set: &SqliteDbSet,
+    paths: &[PathBuf],
+) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
     for path in paths {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(database_error)?;
-        let columns = catalog_columns(&conn)?;
-        ids.extend(catalog_internal_thread_ids(&conn, &columns)?);
+        let Some(handle) = set.handle(path) else {
+            return Err(CodexxError::Database(format!(
+                "无法读取会话数据库: {} ({})",
+                path.display(),
+                set.open_failure(path).unwrap_or("无法打开数据库")
+            )));
+        };
+        ids.extend(catalog_internal_thread_ids(
+            &handle.conn,
+            &handle.catalog_columns,
+        )?);
     }
     Ok(ids)
 }
@@ -142,21 +156,35 @@ fn collect_catalog_repair_threads(
     target_provider: &str,
     syncable_thread_ids: &HashSet<String>,
 ) -> Result<HashMap<String, CatalogRepairThread>> {
+    let discovery = SqliteDiscovery::default();
+    let set = SqliteDbSet::open(paths, &discovery);
+    collect_catalog_repair_threads_on_set(&set, paths, target_provider, syncable_thread_ids)
+}
+
+fn collect_catalog_repair_threads_on_set(
+    set: &SqliteDbSet,
+    paths: &[PathBuf],
+    target_provider: &str,
+    syncable_thread_ids: &HashSet<String>,
+) -> Result<HashMap<String, CatalogRepairThread>> {
     let mut threads = HashMap::new();
     for path in paths {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(database_error)?;
-        if !sqlite_has_table(&conn, "threads")? {
+        let Some(handle) = set.handle(path) else {
+            return Err(CodexxError::Database(format!(
+                "无法读取会话数据库: {} ({})",
+                path.display(),
+                set.open_failure(path).unwrap_or("无法打开数据库")
+            )));
+        };
+        let conn = &handle.conn;
+        if !handle.tables.contains("threads") {
             continue;
         }
-        let columns = table_column_set(&conn, "threads")?;
+        let columns = &handle.thread_columns;
         if !columns.contains("id") {
             continue;
         }
-        let internal_ids = sqlite_subagent_thread_ids(&conn, &columns)?;
+        let internal_ids = sqlite_subagent_thread_ids(conn, columns)?;
         let display_title = coalesce_text_expr(
             &columns,
             &["name", "title", "preview", "first_user_message"],
@@ -295,27 +323,58 @@ pub(super) fn scan_catalog_sync(
     target_provider: &str,
     syncable_thread_ids: &HashSet<String>,
 ) -> Result<CatalogSyncScan> {
-    let internal_ids = scan_catalog_internal_thread_ids(catalog_paths)?;
+    let mut paths: Vec<PathBuf> = thread_paths.to_vec();
+    for path in catalog_paths {
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    let discovery = SqliteDiscovery::default();
+    let set = SqliteDbSet::open(&paths, &discovery);
+    scan_catalog_sync_on_set(
+        &set,
+        thread_paths,
+        catalog_paths,
+        target_provider,
+        syncable_thread_ids,
+    )
+}
+
+pub(super) fn scan_catalog_sync_on_set(
+    set: &SqliteDbSet,
+    thread_paths: &[PathBuf],
+    catalog_paths: &[PathBuf],
+    target_provider: &str,
+    syncable_thread_ids: &HashSet<String>,
+) -> Result<CatalogSyncScan> {
+    let internal_ids = scan_catalog_internal_thread_ids_on_set(set, catalog_paths)?;
     let syncable_thread_ids: HashSet<String> = syncable_thread_ids
         .difference(&internal_ids)
         .cloned()
         .collect();
-    let sources =
-        collect_catalog_repair_threads(thread_paths, target_provider, &syncable_thread_ids)?;
+    let sources = collect_catalog_repair_threads_on_set(
+        set,
+        thread_paths,
+        target_provider,
+        &syncable_thread_ids,
+    )?;
     let mut scan = CatalogSyncScan {
         sources,
         ..CatalogSyncScan::default()
     };
     for path in catalog_paths {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(database_error)?;
-        if !sqlite_has_table(&conn, CATALOG_TABLE)? {
+        let Some(handle) = set.handle(path) else {
+            return Err(CodexxError::Database(format!(
+                "无法读取会话数据库: {} ({})",
+                path.display(),
+                set.open_failure(path).unwrap_or("无法打开数据库")
+            )));
+        };
+        let conn = &handle.conn;
+        if !handle.tables.contains(CATALOG_TABLE) {
             continue;
         }
-        let columns = table_column_set(&conn, CATALOG_TABLE)?;
+        let columns = &handle.catalog_columns;
         if columns.contains("model_provider") && columns.contains("thread_id") {
             let mut statement = conn
                 .prepare(
@@ -334,11 +393,11 @@ pub(super) fn scan_catalog_sync(
                 }
             }
         }
-        if !catalog_supports_repair(&columns) {
+        if !catalog_supports_repair(columns) {
             continue;
         }
-        let host_id = local_catalog_host_id(&conn)?;
-        let existing_ids = catalog_existing_thread_ids(&conn, &columns, &host_id)?;
+        let host_id = local_catalog_host_id(conn)?;
+        let existing_ids = catalog_existing_thread_ids(conn, columns, &host_id)?;
         for id in scan.sources.keys() {
             if !existing_ids.contains(id) {
                 scan.missing_rows += 1;

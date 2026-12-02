@@ -733,6 +733,16 @@ pub(super) struct SqliteDiscovery {
     pub(super) catalog_paths: Vec<PathBuf>,
     pub(super) unreadable_paths: Vec<PathBuf>,
     pub(super) active_scan_failures: Vec<String>,
+    /// Table names captured during the single discovery open of each
+    /// database, so later scans reuse the schema instead of reopening the
+    /// file just to ask `sqlite_master` again.
+    pub(super) tables: HashMap<PathBuf, HashSet<String>>,
+}
+
+impl SqliteDiscovery {
+    pub(super) fn tables_for(&self, path: &Path) -> Option<&HashSet<String>> {
+        self.tables.get(path)
+    }
 }
 
 impl SqliteDiscovery {
@@ -754,6 +764,96 @@ impl SqliteDiscovery {
             .filter(|path| self.thread_paths.contains(path) || self.catalog_paths.contains(path))
             .cloned()
             .collect()
+    }
+}
+
+/// One read-only connection per SQLite database, opened once per command
+/// phase and shared by every scan in that phase (thread scan, catalog scan,
+/// preview list). `rusqlite::Connection` is not `Send`, so a set is only
+/// ever used on the single `spawn_blocking` thread that opened it, and a
+/// set is never carried across commands.
+pub(super) struct SqliteDbHandle {
+    pub(super) path: PathBuf,
+    pub(super) conn: Connection,
+    pub(super) tables: HashSet<String>,
+    pub(super) thread_columns: HashSet<String>,
+    pub(super) catalog_columns: HashSet<String>,
+}
+
+pub(super) struct SqliteDbSet {
+    pub(super) handles: Vec<SqliteDbHandle>,
+    pub(super) open_failures: Vec<(PathBuf, String)>,
+}
+
+fn sqlite_table_names_on_conn(conn: &Connection) -> HashSet<String> {
+    let Ok(mut stmt) = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'") else {
+        return HashSet::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return HashSet::new();
+    };
+    rows.flatten().collect()
+}
+
+impl SqliteDbSet {
+    pub(super) fn open(paths: &[PathBuf], discovery: &SqliteDiscovery) -> Self {
+        let mut handles = Vec::new();
+        let mut open_failures = Vec::new();
+        let mut seen = HashSet::new();
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let conn = match Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(conn) => conn,
+                Err(error) => {
+                    open_failures.push((path.clone(), error.to_string()));
+                    continue;
+                }
+            };
+            // Schema comes from the discovery pass when available; a path
+            // the discovery did not see is inspected on this same
+            // connection, never by opening the file a second time.
+            let tables = discovery
+                .tables_for(path)
+                .cloned()
+                .unwrap_or_else(|| sqlite_table_names_on_conn(&conn));
+            let thread_columns = if tables.contains("threads") {
+                table_column_set(&conn, "threads").unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            let catalog_columns = if tables.contains("local_thread_catalog") {
+                table_column_set(&conn, "local_thread_catalog").unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            handles.push(SqliteDbHandle {
+                path: path.clone(),
+                conn,
+                tables,
+                thread_columns,
+                catalog_columns,
+            });
+        }
+        Self {
+            handles,
+            open_failures,
+        }
+    }
+
+    pub(super) fn handle(&self, path: &Path) -> Option<&SqliteDbHandle> {
+        self.handles.iter().find(|handle| handle.path == path)
+    }
+
+    pub(super) fn open_failure(&self, path: &Path) -> Option<&str> {
+        self.open_failures
+            .iter()
+            .find(|(failed, _)| failed == path)
+            .map(|(_, error)| error.as_str())
     }
 }
 
@@ -901,6 +1001,7 @@ fn discover_sqlite_databases_with_busy_timeout(
     let mut seen_paths = HashSet::new();
     let mut unreadable_paths = Vec::new();
     let mut active_scan_failures = Vec::new();
+    let mut discovered_tables: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
     for root in sqlite_storage_roots(codex_dir) {
         let entries = match fs::read_dir(&root.path) {
@@ -981,6 +1082,7 @@ fn discover_sqlite_databases_with_busy_timeout(
             if !has_session_tables && !has_related_tables {
                 continue;
             }
+            discovered_tables.insert(path.clone(), tables.clone());
             databases.push(DiscoveredSqlite {
                 state_version: sqlite_state_version(&path),
                 path,
@@ -1044,6 +1146,7 @@ fn discover_sqlite_databases_with_busy_timeout(
         ),
         unreadable_paths,
         active_scan_failures,
+        tables: discovered_tables,
     }
 }
 
@@ -1680,40 +1783,82 @@ pub(super) fn scan_sqlite_with_paths(
     rollouts: &RolloutScan,
     target_provider: &str,
 ) -> Result<SqliteScan> {
-    let mut scan = SqliteScan::default();
-    let mut thread_ids = HashSet::new();
-    let mut syncable_thread_ids = HashSet::new();
-    let mut archived_thread_ids = HashSet::new();
-    let mut rollout_paths_by_thread_id = HashMap::new();
-    let mut subagent_ids = rollouts.internal_thread_ids.clone();
-    let mut mismatched_ids = HashSet::new();
+    let discovery = SqliteDiscovery::default();
+    let set = SqliteDbSet::open(sqlite_paths, &discovery);
+    Ok(scan_sqlite_on_set(&set, sqlite_paths, &[], rollouts, target_provider)?.0)
+}
+
+fn finish_sqlite_scan(scan: &mut SqliteScan, mut subagent_ids: HashSet<String>) {
+    subagent_ids.retain(|id| scan.thread_ids.contains(id));
+    scan.syncable_thread_ids
+        .retain(|id| !subagent_ids.contains(id));
+    scan.rollout_paths_by_thread_id
+        .retain(|id, _| !subagent_ids.contains(id));
+    scan.mismatched_thread_ids
+        .retain(|id| !subagent_ids.contains(id));
+    scan.sqlite_threads = scan.thread_ids.len();
+    scan.subagent_threads = subagent_ids.len();
+    scan.top_level_threads = scan.thread_ids.len().saturating_sub(subagent_ids.len());
+    scan.mismatched_threads = scan.mismatched_thread_ids.len();
+    scan.subagent_thread_ids = subagent_ids;
+}
+
+/// One pass over `sqlite_paths` on the already-open `SqliteDbSet`,
+/// producing both the scan over all paths and the scan over the
+/// `active_paths` subset. A database that is both active and a thread
+/// database is read once, not once per aggregate. The returned scans are
+/// unclassified (`rollouts` carries no internal ids yet); callers apply
+/// [`reclassify_sqlite_scan`] in memory once the internal ids are known,
+/// instead of rescanning the `threads` table.
+pub(super) fn scan_sqlite_on_set(
+    set: &SqliteDbSet,
+    sqlite_paths: &[PathBuf],
+    active_paths: &[PathBuf],
+    rollouts: &RolloutScan,
+    target_provider: &str,
+) -> Result<(SqliteScan, SqliteScan)> {
+    let mut all = SqliteScan::default();
+    let mut active = SqliteScan::default();
+    let mut all_subagent_ids = rollouts.internal_thread_ids.clone();
+    let mut active_subagent_ids = rollouts.internal_thread_ids.clone();
+    let active_set: HashSet<&PathBuf> = active_paths.iter().collect();
     for path in sqlite_paths {
-        let conn = match Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(conn) => conn,
-            Err(e) => {
-                scan.scan_failures
-                    .push(format!("无法读取当前活动 SQLite: {} ({e})", path.display()));
-                continue;
+        let is_active = active_set.contains(path);
+        let Some(handle) = set.handle(path) else {
+            let failure = format!(
+                "无法读取当前活动 SQLite: {} ({})",
+                path.display(),
+                set.open_failure(path).unwrap_or("无法打开数据库")
+            );
+            all.scan_failures.push(failure.clone());
+            if is_active {
+                active.scan_failures.push(failure);
             }
+            continue;
         };
-        if !sqlite_has_table(&conn, "threads")? {
+        let conn = &handle.conn;
+        if !sqlite_has_table(conn, "threads")? {
             continue;
         }
-        let cols = table_column_set(&conn, "threads")?;
+        let cols = &handle.thread_columns;
         if !cols.contains("id") || !cols.contains("model_provider") {
-            scan.scan_failures.push(format!(
+            let failure = format!(
                 "当前活动 SQLite 的 threads 表缺少 id 或 model_provider 字段: {}",
                 path.display()
-            ));
+            );
+            all.scan_failures.push(failure.clone());
+            if is_active {
+                active.scan_failures.push(failure);
+            }
             continue;
         }
-        scan.sqlite_dbs += 1;
-        let cwd_col = sql_select_column(&cols, "cwd", "NULL");
-        let rollout_col = sql_select_column(&cols, "rollout_path", "NULL");
-        let archived_col = sql_select_column(&cols, "archived", "0");
+        all.sqlite_dbs += 1;
+        if is_active {
+            active.sqlite_dbs += 1;
+        }
+        let cwd_col = sql_select_column(cols, "cwd", "NULL");
+        let rollout_col = sql_select_column(cols, "rollout_path", "NULL");
+        let archived_col = sql_select_column(cols, "archived", "0");
         let query = format!(
             "SELECT \"id\", \"model_provider\", {cwd_col}, {rollout_col}, {archived_col} FROM threads"
         );
@@ -1734,50 +1879,62 @@ pub(super) fn scan_sqlite_with_paths(
         for row in rows {
             let (id, provider, cwd, rollout_path, archived) =
                 row.map_err(|e| CodexxError::Database(e.to_string()))?;
-            thread_ids.insert(id.clone());
             let archived = archived != 0;
-            if archived {
-                archived_thread_ids.insert(id.clone());
-            } else {
-                syncable_thread_ids.insert(id.clone());
-                if let Some(rollout_path) = rollout_path
-                    .map(|path| path.trim().to_string())
-                    .filter(|path| !path.is_empty())
-                {
-                    rollout_paths_by_thread_id.insert(id.clone(), rollout_path);
+            for scan in std::iter::once(&mut all).chain(is_active.then_some(&mut active)) {
+                scan.thread_ids.insert(id.clone());
+                if archived {
+                    scan.archived_thread_ids.insert(id.clone());
+                } else {
+                    scan.syncable_thread_ids.insert(id.clone());
+                    if let Some(rollout_path) = rollout_path
+                        .as_ref()
+                        .map(|path| path.trim().to_string())
+                        .filter(|path| !path.is_empty())
+                    {
+                        scan.rollout_paths_by_thread_id
+                            .insert(id.clone(), rollout_path);
+                    }
+                }
+                if sqlite_thread_needs_alignment(
+                    rollouts,
+                    target_provider,
+                    &SqliteThreadIndexState {
+                        thread_id: &id,
+                        provider: provider.as_deref(),
+                        cwd: cwd.as_deref(),
+                        cwd_column: cols.contains("cwd"),
+                        archived,
+                    },
+                ) {
+                    scan.mismatched_thread_ids.insert(id.clone());
                 }
             }
-            if sqlite_thread_needs_alignment(
-                rollouts,
-                target_provider,
-                &SqliteThreadIndexState {
-                    thread_id: &id,
-                    provider: provider.as_deref(),
-                    cwd: cwd.as_deref(),
-                    cwd_column: cols.contains("cwd"),
-                    archived,
-                },
-            ) {
-                mismatched_ids.insert(id);
-            }
         }
-        subagent_ids.extend(sqlite_subagent_thread_ids(&conn, &cols)?);
+        let db_subagent_ids = sqlite_subagent_thread_ids(conn, cols)?;
+        all_subagent_ids.extend(db_subagent_ids.iter().cloned());
+        if is_active {
+            active_subagent_ids.extend(db_subagent_ids);
+        }
     }
-    subagent_ids.retain(|id| thread_ids.contains(id));
-    syncable_thread_ids.retain(|id| !subagent_ids.contains(id));
-    rollout_paths_by_thread_id.retain(|id, _| !subagent_ids.contains(id));
-    mismatched_ids.retain(|id| !subagent_ids.contains(id));
-    scan.sqlite_threads = thread_ids.len();
-    scan.subagent_threads = subagent_ids.len();
-    scan.top_level_threads = thread_ids.len().saturating_sub(subagent_ids.len());
-    scan.mismatched_threads = mismatched_ids.len();
-    scan.thread_ids = thread_ids;
-    scan.syncable_thread_ids = syncable_thread_ids;
-    scan.archived_thread_ids = archived_thread_ids;
-    scan.subagent_thread_ids = subagent_ids;
-    scan.rollout_paths_by_thread_id = rollout_paths_by_thread_id;
-    scan.mismatched_thread_ids = mismatched_ids;
-    Ok(scan)
+    finish_sqlite_scan(&mut all, all_subagent_ids);
+    finish_sqlite_scan(&mut active, active_subagent_ids);
+    Ok((all, active))
+}
+
+/// Apply the internal-thread classification to a scan produced by
+/// [`scan_sqlite_on_set`] without rereading any database. This is exactly
+/// what a classified rescan would produce: the mismatch test only looks
+/// at provider/cwd (the rollout `cwd` map is empty at scan time in both
+/// cases), and internal threads are excluded from the syncable, rollout
+/// and mismatched sets by being added to the subagent set.
+pub(super) fn reclassify_sqlite_scan(
+    mut scan: SqliteScan,
+    internal_thread_ids: &HashSet<String>,
+) -> SqliteScan {
+    let mut subagent_ids = scan.subagent_thread_ids.clone();
+    subagent_ids.extend(internal_thread_ids.iter().cloned());
+    finish_sqlite_scan(&mut scan, subagent_ids);
+    scan
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1817,28 +1974,44 @@ pub(super) fn list_session_previews_with_paths(
     target_provider: &str,
     limit: usize,
 ) -> Result<(Vec<SessionPreview>, Vec<String>)> {
+    let discovery = SqliteDiscovery::default();
+    let set = SqliteDbSet::open(sqlite_paths, &discovery);
+    list_session_previews_on_set(&set, sqlite_paths, rollouts, target_provider, limit)
+}
+
+/// Maximum internal-thread ids that can be bound as SQL parameters for the
+/// per-database preview limit. Beyond this the query falls back to the old
+/// unlimited scan, so correctness never depends on the variable limit.
+const PREVIEW_INTERNAL_ID_PARAM_LIMIT: usize = 5000;
+
+pub(super) fn list_session_previews_on_set(
+    set: &SqliteDbSet,
+    sqlite_paths: &[PathBuf],
+    rollouts: &RolloutScan,
+    target_provider: &str,
+    limit: usize,
+) -> Result<(Vec<SessionPreview>, Vec<String>)> {
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
 
     for path in sqlite_paths {
-        let conn = match Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(conn) => conn,
-            Err(e) => {
-                warnings.push(format!("无法读取会话数据库: {} ({e})", path.display()));
-                continue;
-            }
+        let Some(handle) = set.handle(path) else {
+            warnings.push(format!(
+                "无法读取会话数据库: {} ({})",
+                path.display(),
+                set.open_failure(path).unwrap_or("无法打开数据库")
+            ));
+            continue;
         };
-        if !sqlite_has_table(&conn, "threads")? {
+        let conn = &handle.conn;
+        if !handle.tables.contains("threads") {
             continue;
         }
-        let cols = table_column_set(&conn, "threads")?;
+        let cols = &handle.thread_columns;
         if !cols.contains("id") {
             continue;
         }
-        let subagent_thread_ids = sqlite_subagent_thread_ids(&conn, &cols)?;
+        let subagent_thread_ids = sqlite_subagent_thread_ids(conn, cols)?;
 
         let title_col = sql_select_column(&cols, "title", "NULL");
         let name_col = sql_select_column(&cols, "name", "NULL");
@@ -1862,14 +2035,55 @@ pub(super) fn list_session_previews_with_paths(
             "\"id\""
         };
 
-        let query = format!(
-            "SELECT \"id\", {title_col}, {first_message_col}, {preview_col}, {provider_col}, {model_col}, {cwd_col}, {rollout_col}, {updated_ms_col}, {updated_col}, {archived_col}, {has_user_event_col}, {name_col} FROM threads ORDER BY {order_col} DESC"
+        // Bound the per-database scan in SQL instead of loading every
+        // thread and truncating in memory. Ordinary sessions sort before
+        // internal ones, so `LIMIT 2 * limit` returns at least the top
+        // `limit` ordinary rows and the top `limit` internal rows of this
+        // database: a row can only be cut off when at least `2 * limit`
+        // rows of its own class are newer than it in the same database,
+        // which already exceeds the global `limit` for that class. The
+        // Rust-side merge below (dedupe, ordinary-first, take(limit),
+        // re-sort) is unchanged, so order and totals are preserved.
+        let per_db_limit = limit.max(1).saturating_mul(2) as i64;
+        let mut internal_ids: Vec<String> = subagent_thread_ids
+            .iter()
+            .cloned()
+            .chain(rollouts.internal_thread_ids.iter().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        internal_ids.sort();
+        let select = format!(
+            "SELECT \"id\", {title_col}, {first_message_col}, {preview_col}, {provider_col}, {model_col}, {cwd_col}, {rollout_col}, {updated_ms_col}, {updated_col}, {archived_col}, {has_user_event_col}, {name_col} FROM threads"
         );
+        let (query, params): (String, Vec<rusqlite::types::Value>) = if internal_ids.is_empty() {
+            (
+                format!("{select} ORDER BY {order_col} DESC LIMIT ?"),
+                vec![rusqlite::types::Value::Integer(per_db_limit)],
+            )
+        } else if internal_ids.len() <= PREVIEW_INTERNAL_ID_PARAM_LIMIT {
+            let placeholders = vec!["?"; internal_ids.len()].join(", ");
+            let mut params: Vec<rusqlite::types::Value> = internal_ids
+                .into_iter()
+                .map(rusqlite::types::Value::Text)
+                .collect();
+            params.push(rusqlite::types::Value::Integer(per_db_limit));
+            (
+                    format!(
+                        "{select} ORDER BY CASE WHEN \"id\" IN ({placeholders}) THEN 1 ELSE 0 END, {order_col} DESC LIMIT ?"
+                    ),
+                    params,
+                )
+        } else {
+            // Too many internal ids to bind: keep the old unlimited
+            // query for this database rather than returning a wrong list.
+            (format!("{select} ORDER BY {order_col} DESC"), Vec::new())
+        };
         let mut stmt = conn
             .prepare(&query)
             .map_err(|e| CodexxError::Database(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 let id: String = row.get(0)?;
                 let title: Option<String> = row.get(1)?;
                 let first_message: Option<String> = row.get(2)?;
@@ -2507,6 +2721,101 @@ mod tests {
             assert_eq!(preview.is_subagent, preview.id == "internal");
             assert_eq!(preview.needs_sync, preview.id != "internal");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reclassify_sqlite_scan_matches_classified_scan() {
+        let dir = temp_codex_dir("reclassify-scan");
+        let database = dir.join("state_10.sqlite");
+        create_thread_database(&database, "user-one", "openai");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE threads ADD COLUMN source TEXT;
+             INSERT INTO threads VALUES ('internal-one', 'openai', 'Internal', 10, 'cli'),
+               ('db-subagent', 'openai', 'Subagent', 9, 'subagent'),
+               ('user-two', 'custom', 'Current', 8, 'cli');",
+        )
+        .unwrap();
+        drop(conn);
+        let paths = [database];
+        let internal = HashSet::from(["internal-one".to_string()]);
+        let unclassified =
+            scan_sqlite_with_paths(&paths, &RolloutScan::default(), "custom").unwrap();
+        let classified = scan_sqlite_with_paths(
+            &paths,
+            &RolloutScan {
+                internal_thread_ids: internal.clone(),
+                ..RolloutScan::default()
+            },
+            "custom",
+        )
+        .unwrap();
+        let reclassified = reclassify_sqlite_scan(unclassified, &internal);
+        assert_eq!(
+            reclassified.syncable_thread_ids,
+            classified.syncable_thread_ids
+        );
+        assert_eq!(
+            reclassified.subagent_thread_ids,
+            classified.subagent_thread_ids
+        );
+        assert_eq!(
+            reclassified.mismatched_thread_ids,
+            classified.mismatched_thread_ids
+        );
+        assert_eq!(
+            reclassified.rollout_paths_by_thread_id,
+            classified.rollout_paths_by_thread_id
+        );
+        assert_eq!(reclassified.sqlite_threads, classified.sqlite_threads);
+        assert_eq!(reclassified.top_level_threads, classified.top_level_threads);
+        assert_eq!(reclassified.sqlite_dbs, classified.sqlite_dbs);
+        assert!(reclassified.syncable_thread_ids.contains("user-one"));
+        assert!(reclassified.syncable_thread_ids.contains("user-two"));
+        assert!(!reclassified.syncable_thread_ids.contains("internal-one"));
+        assert!(!reclassified.mismatched_thread_ids.contains("internal-one"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_limit_keeps_ordinary_rows_from_internal_heavy_database() {
+        let dir = temp_codex_dir("preview-limit-multi-db");
+        let first = dir.join("state_10.sqlite");
+        create_thread_database(&first, "older-ordinary", "openai");
+        let conn = Connection::open(&first).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE threads ADD COLUMN source TEXT;
+             INSERT INTO threads VALUES ('new-internal-one', 'openai', 'Internal', 100, 'internal_guardian'),
+               ('new-internal-two', 'openai', 'Internal', 99, 'subagent_review'),
+               ('new-internal-three', 'openai', 'Internal', 98, 'subagent');",
+        )
+        .unwrap();
+        drop(conn);
+        let second = dir.join("state_9.sqlite");
+        create_thread_database(&second, "newer-ordinary", "openai");
+        Connection::open(&second)
+            .unwrap()
+            .execute(
+                "UPDATE threads SET updated_at_ms = 50 WHERE id = 'newer-ordinary'",
+                [],
+            )
+            .unwrap();
+        let (previews, warnings) = list_session_previews_with_paths(
+            &[first, second],
+            &RolloutScan::default(),
+            "custom",
+            2,
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            previews
+                .iter()
+                .map(|preview| preview.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["newer-ordinary", "older-ordinary"]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
