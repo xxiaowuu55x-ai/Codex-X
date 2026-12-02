@@ -9,9 +9,11 @@ use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use toml_edit::{value, DocumentMut, ImDocument, Item, Key, Table, TableLike};
 
@@ -977,14 +979,29 @@ fn analyze(
 
 pub(crate) fn check_codex_config_inner(config_dir: Option<String>) -> Result<ConfigHealthReport> {
     let codex_dir = resolve_codex_dir(config_dir)?;
+    let scope = normalized_path_scope(&codex_dir);
     let snapshot = bounded_snapshot(&config_path(&codex_dir));
-    Ok(analyze(
-        &codex_dir,
-        &snapshot,
-        has_chatgpt_auth(&codex_dir),
-        &session_references(&codex_dir),
-    )
-    .0)
+    let stamps = health_input_stamps(&codex_dir, &snapshot);
+    if let Some(cached) = health_cache_hit(&scope, &stamps) {
+        return Ok(cached);
+    }
+    let (snapshot, chatgpt_auth, sessions) = collect_health_inputs(&codex_dir, snapshot);
+    let (report, _) = analyze(&codex_dir, &snapshot, chatgpt_auth, &sessions);
+    health_cache_store(&scope, &stamps, &report);
+    Ok(report)
+}
+
+/// Inputs that make a health report expensive: reading and parsing the auth
+/// file plus scanning the session databases and profile definitions. Collected
+/// once per check/repair and reused while the cheap input stamps prove that
+/// nothing they depend on changed.
+fn collect_health_inputs(
+    codex_dir: &Path,
+    snapshot: Snapshot,
+) -> (Snapshot, bool, SessionReferences) {
+    let chatgpt_auth = has_chatgpt_auth(codex_dir);
+    let sessions = session_references(codex_dir);
+    (snapshot, chatgpt_auth, sessions)
 }
 
 fn repair_with_before_write<F: FnOnce()>(
@@ -993,13 +1010,12 @@ fn repair_with_before_write<F: FnOnce()>(
     before_write: F,
 ) -> Result<ConfigHealthRepairResult> {
     // A stale or nonrepairable request must not even create the lock directory.
+    // Collect the expensive inputs once; later steps reuse them while the
+    // cheap stamps below prove the auth/session inputs did not change.
     let snapshot = bounded_snapshot(&config_path(codex_dir));
-    let (report, replacement) = analyze(
-        codex_dir,
-        &snapshot,
-        has_chatgpt_auth(codex_dir),
-        &session_references(codex_dir),
-    );
+    let mut stamps = health_input_stamps(codex_dir, &snapshot);
+    let (mut snapshot, mut chatgpt_auth, mut sessions) = collect_health_inputs(codex_dir, snapshot);
+    let (mut report, mut replacement) = analyze(codex_dir, &snapshot, chatgpt_auth, &sessions);
     if report.fingerprint != expected_fingerprint {
         return Err(CodexxError::Config(
             "配置已发生变化，请重新检查后再修复。".to_string(),
@@ -1013,17 +1029,21 @@ fn repair_with_before_write<F: FnOnce()>(
         });
     }
     let _lock = acquire_live_config_lock(codex_dir)?;
-    let snapshot = bounded_snapshot(&config_path(codex_dir));
-    let (report, replacement) = analyze(
-        codex_dir,
-        &snapshot,
-        has_chatgpt_auth(codex_dir),
-        &session_references(codex_dir),
-    );
-    if report.fingerprint != expected_fingerprint {
-        return Err(CodexxError::Config(
-            "配置已发生变化，请重新检查后再修复。".to_string(),
-        ));
+    // Re-read only the config snapshot after acquiring the lock. If the config
+    // bytes and the auth/session stamps are unchanged, the first analysis is
+    // still current; otherwise collect once more and re-check the fingerprint.
+    let fresh_snapshot = bounded_snapshot(&config_path(codex_dir));
+    let fresh_stamps = health_input_stamps(codex_dir, &fresh_snapshot);
+    let snapshot_changed = !snapshots_equal(&snapshot, &fresh_snapshot);
+    if snapshot_changed || fresh_stamps.deps != stamps.deps {
+        stamps = fresh_stamps;
+        (snapshot, chatgpt_auth, sessions) = collect_health_inputs(codex_dir, fresh_snapshot);
+        (report, replacement) = analyze(codex_dir, &snapshot, chatgpt_auth, &sessions);
+        if report.fingerprint != expected_fingerprint {
+            return Err(CodexxError::Config(
+                "配置已发生变化，请重新检查后再修复。".to_string(),
+            ));
+        }
     }
     let (Some(replacement), Snapshot::Bytes(before)) = (replacement, snapshot) else {
         return Ok(ConfigHealthRepairResult {
@@ -1041,34 +1061,234 @@ fn repair_with_before_write<F: FnOnce()>(
     }
     let backup_id = create_backup(codex_dir, "repair-config")?;
     before_write();
-    if fingerprint(
-        codex_dir,
-        &Snapshot::Bytes(before.clone()),
-        has_chatgpt_auth(codex_dir),
-        &session_references(codex_dir),
-    ) != expected_fingerprint
-    {
-        return Err(CodexxError::Config(
-            "登录状态或会话配置已发生变化，请重新检查后再修复。".to_string(),
-        ));
+    // `before_write` runs between the backup and the write. When the cheap
+    // stamps show the auth/session inputs are untouched, the earlier analysis
+    // still stands and no database scan is needed. When they moved, fall back
+    // to the original re-check: fingerprint the pre-write snapshot against
+    // freshly read auth/session inputs. A config-only external edit keeps the
+    // fingerprint and is caught by the atomic write below, preserving its
+    // "已被其他程序修改" error.
+    let after_write_stamps =
+        health_input_stamps(codex_dir, &bounded_snapshot(&config_path(codex_dir)));
+    if after_write_stamps.deps != stamps.deps {
+        let fresh_auth = has_chatgpt_auth(codex_dir);
+        let fresh_sessions = session_references(codex_dir);
+        if fingerprint(
+            codex_dir,
+            &Snapshot::Bytes(before.clone()),
+            fresh_auth,
+            &fresh_sessions,
+        ) != expected_fingerprint
+        {
+            return Err(CodexxError::Config(
+                "登录状态或会话配置已发生变化，请重新检查后再修复。".to_string(),
+            ));
+        }
+        chatgpt_auth = fresh_auth;
+        sessions = fresh_sessions;
+        stamps = after_write_stamps;
     }
     atomic_write_if_unchanged(
         &config_path(codex_dir),
         Some(&before),
         replacement.as_bytes(),
     )?;
+    // The write changed the config, so the cached check report for this scope
+    // is stale; drop it rather than serving the pre-repair report.
+    health_cache_invalidate(&normalized_path_scope(codex_dir));
     let after = bounded_snapshot(&config_path(codex_dir));
+    let after_stamps = health_input_stamps(codex_dir, &after);
+    let report = if after_stamps.deps == stamps.deps {
+        // Auth and sessions did not move during the write, so the pre-write
+        // inputs still describe them; only the config snapshot is new.
+        analyze(codex_dir, &after, chatgpt_auth, &sessions).0
+    } else {
+        let (after, fresh_auth, fresh_sessions) = collect_health_inputs(codex_dir, after);
+        analyze(codex_dir, &after, fresh_auth, &fresh_sessions).0
+    };
+    health_cache_store(&normalized_path_scope(codex_dir), &after_stamps, &report);
     Ok(ConfigHealthRepairResult {
-        report: analyze(
-            codex_dir,
-            &after,
-            has_chatgpt_auth(codex_dir),
-            &session_references(codex_dir),
-        )
-        .0,
+        report,
         backup_id,
         changed: true,
     })
+}
+
+/// Cheap input stamps for a health check: the config file's length + mtime
+/// and a hash of everything else the report depends on (auth file, session
+/// databases, profile definitions). Comparing stamps avoids re-reading the
+/// auth file, re-opening every session database and re-parsing up to 32
+/// profile files when nothing changed — e.g. when the user merely switches
+/// back to the window. A stamp is a heuristic, not a content hash: a rewrite
+/// that preserves length and lands in the same mtime tick would false-hit.
+/// Filesystem mtimes have nanosecond resolution here, so that requires an
+/// adversarial same-length rewrite in the same tick.
+struct HealthStamps {
+    config: String,
+    deps: String,
+}
+
+fn file_stamp(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| format!("{}.{}", duration.as_secs(), duration.subsec_nanos()))
+                .unwrap_or_default();
+            format!("{}:{}", metadata.len(), modified)
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+fn expand_health_sqlite_home(codex_dir: &Path, value: &str) -> PathBuf {
+    let trimmed = value.trim();
+    if trimmed == "~" {
+        return crate::paths::home_dir().unwrap_or_else(|_| codex_dir.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return crate::paths::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|_| PathBuf::from(trimmed));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        codex_dir.join(path)
+    }
+}
+
+fn health_input_stamps(codex_dir: &Path, snapshot: &Snapshot) -> HealthStamps {
+    let config = file_stamp(&config_path(codex_dir));
+    let mut digest = Sha256::new();
+    digest.update(b"auth\0");
+    digest.update(file_stamp(&auth_path(codex_dir)).as_bytes());
+    let mut roots = vec![codex_dir.to_path_buf(), codex_dir.join("sqlite")];
+    if let Snapshot::Bytes(bytes) = snapshot {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if let Ok(doc) = text.parse::<DocumentMut>() {
+                if let Some(home) = crate::string_value(&doc, "sqlite_home") {
+                    roots.push(expand_health_sqlite_home(codex_dir, &home));
+                }
+            }
+        }
+    }
+    for root in &roots {
+        digest.update(b"dir\0");
+        digest.update(root.display().to_string().as_bytes());
+        digest.update([0]);
+        digest.update(file_stamp(root).as_bytes());
+        if let Ok(entries) = fs::read_dir(root) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    name.ends_with("-wal")
+                        || name.ends_with("-shm")
+                        || path
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| {
+                                matches!(
+                                    extension.to_ascii_lowercase().as_str(),
+                                    "db" | "sqlite" | "sqlite3"
+                                )
+                            })
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                digest.update(path.display().to_string().as_bytes());
+                digest.update([0]);
+                digest.update(file_stamp(&path).as_bytes());
+            }
+        }
+    }
+    // Profile definitions in the config directory root.
+    if let Ok(entries) = fs::read_dir(codex_dir) {
+        let mut profiles: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".config.toml") && name != ".config.toml")
+            })
+            .collect();
+        profiles.sort();
+        digest.update(format!("profiles:{}\0", profiles.len()).as_bytes());
+        for path in profiles {
+            digest.update(path.display().to_string().as_bytes());
+            digest.update([0]);
+            digest.update(file_stamp(&path).as_bytes());
+        }
+    }
+    HealthStamps {
+        config,
+        deps: format!("{:x}", digest.finalize()),
+    }
+}
+
+fn snapshots_equal(left: &Snapshot, right: &Snapshot) -> bool {
+    match (left, right) {
+        (Snapshot::Missing, Snapshot::Missing) => true,
+        (Snapshot::Unavailable(left), Snapshot::Unavailable(right)) => left == right,
+        (Snapshot::Bytes(left), Snapshot::Bytes(right)) => left == right,
+        _ => false,
+    }
+}
+
+struct CachedHealthReport {
+    config: String,
+    deps: String,
+    report: ConfigHealthReport,
+}
+
+fn health_reports() -> &'static Mutex<HashMap<String, CachedHealthReport>> {
+    static REPORTS: OnceLock<Mutex<HashMap<String, CachedHealthReport>>> = OnceLock::new();
+    REPORTS.get_or_init(Mutex::default)
+}
+
+fn health_cache_hit(scope: &str, stamps: &HealthStamps) -> Option<ConfigHealthReport> {
+    let reports = health_reports().lock().ok()?;
+    let cached = reports.get(scope)?;
+    if cached.config != stamps.config || cached.deps != stamps.deps {
+        return None;
+    }
+    let mut report = cached.report.clone();
+    // The conclusions are cached; the timestamp describes this check.
+    report.checked_at = Utc::now().to_rfc3339();
+    Some(report)
+}
+
+fn health_cache_store(scope: &str, stamps: &HealthStamps, report: &ConfigHealthReport) {
+    let Ok(mut reports) = health_reports().lock() else {
+        return;
+    };
+    if reports.len() >= 8 && !reports.contains_key(scope) {
+        reports.clear();
+    }
+    reports.insert(
+        scope.to_string(),
+        CachedHealthReport {
+            config: stamps.config.clone(),
+            deps: stamps.deps.clone(),
+            report: report.clone(),
+        },
+    );
+}
+
+fn health_cache_invalidate(scope: &str) {
+    if let Ok(mut reports) = health_reports().lock() {
+        reports.remove(scope);
+    }
 }
 
 pub(crate) fn repair_codex_config_inner(
@@ -1795,6 +2015,31 @@ mod tests {
             Fixture::new(&CUSTOM.replace("model_provider = 'custom'", "model_provider = 'openai'"));
         fixture.sessions(&["my_codex"]);
         assert!(!fixture.check().can_repair);
+    }
+
+    #[test]
+    fn repeat_check_reuses_cached_report_until_inputs_change() {
+        let fixture = Fixture::new(CUSTOM);
+        fixture.sessions(&["my_codex"]);
+        let first = fixture.check();
+        assert_eq!(first.status, "issues");
+        // Nothing changed: the second check is served from the cached report
+        // without re-scanning the session database or profiles.
+        let second = fixture.check();
+        assert_eq!(second.fingerprint, first.fingerprint);
+        assert_eq!(second.status, first.status);
+        // A new auth file changes the session stamps and the fingerprint, so
+        // the next check must re-analyze instead of serving the cached report.
+        // (Adding a second historical provider would make the report
+        // unrepairable by design, so the input change uses the auth file
+        // while the single session provider stays repairable.)
+        fixture.login();
+        let third = fixture.check();
+        assert_ne!(third.fingerprint, first.fingerprint);
+        assert_eq!(third.status, "issues");
+        let repaired = fixture.repair(&third);
+        assert_eq!(repaired.report.status, "healthy");
+        assert_eq!(fixture.check().status, "healthy");
     }
 
     #[test]

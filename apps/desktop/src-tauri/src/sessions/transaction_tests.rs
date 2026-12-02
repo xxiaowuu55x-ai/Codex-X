@@ -254,6 +254,58 @@ fn blocked_rollout_scan_aborts_before_hooks_or_database_updates() {
 }
 
 #[test]
+fn deferred_begin_aborts_when_database_changes_during_scan() {
+    let fixture = RolloutFailureFixture::new("deferred-begin-toctou");
+    let mut pending = prepare_sqlite_updates(
+        &[fixture.database.clone(), fixture.catalog.clone()],
+        std::slice::from_ref(&fixture.catalog),
+    )
+    .unwrap();
+    // Preparing must not hold the write lock: an external writer can
+    // still commit while the sync scan is running.
+    Connection::open(&fixture.database)
+        .unwrap()
+        .execute(
+            "UPDATE threads SET model_provider = 'external-writer' WHERE id = ?1",
+            [fixture.ids[0]],
+        )
+        .unwrap();
+    let mut journal = MutationJournal::default();
+    let error = execute_provider_sync_mutation(
+        &fixture.scan(),
+        &mut pending,
+        "custom",
+        &HashMap::new(),
+        &fixture.ids.map(str::to_string).into_iter().collect(),
+        &mut journal,
+        &mut |_| Ok(()),
+    )
+    .err()
+    .expect("a concurrent database write must abort the sync before any index update");
+    assert!(
+        error.to_string().contains("会话数据库已发生变化"),
+        "{error}"
+    );
+    // The concurrent write is kept, not overwritten, and the other
+    // database is untouched.
+    assert_eq!(
+        thread_provider(&fixture.database, fixture.ids[0]),
+        "external-writer"
+    );
+    assert_eq!(thread_provider(&fixture.database, fixture.ids[1]), "openai");
+    assert_eq!(fixture.catalog_provider(fixture.ids[0]), "openai");
+    // Rollout files were written before the apply stage, so they are
+    // restored by the caller's rollback, exactly as in the sync flow.
+    assert!(rollback_mutation(&journal, &mut pending).is_empty());
+    for index in 0..2 {
+        assert_eq!(
+            fs::read(&fixture.rollouts[index]).unwrap(),
+            fixture.originals[index]
+        );
+    }
+}
+
+#[test]
 fn concurrent_rollout_change_is_rejected_before_file_or_database_updates() {
     let fixture = RolloutFailureFixture::new("bounded-skip-rollback");
     let mut external = fixture.originals[1].clone();
@@ -818,6 +870,9 @@ fn failed_sqlite_commit_rolls_back_without_snapshot_restore() {
         catalog_columns: HashSet::new(),
         counts: SqliteUpdateCounts::default(),
         transaction_open: true,
+        // This fixture opens its own transaction directly; the baseline
+        // is unused because `commit_sqlite_updates` is called directly.
+        baseline_data_version: 0,
     }];
     let mut journal = MutationJournal::default();
 

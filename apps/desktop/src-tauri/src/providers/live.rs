@@ -684,17 +684,34 @@ pub(crate) fn get_provider_config_base_inner(config_dir: Option<String>) -> Resu
         .to_string())
 }
 
-fn overlay_provider_template(base: &mut DocumentMut, template: &DocumentMut) -> Result<()> {
-    for (key, item) in template.as_table().iter() {
+fn overlay_provider_template(base: &mut DocumentMut, template: &mut DocumentMut) -> Result<()> {
+    // Move items out of the template instead of cloning them: the template is
+    // consumed by this overlay, and its tables can be large (model catalogs,
+    // provider tables). Keys are collected first because removal mutates the
+    // table being iterated.
+    let keys: Vec<String> = template
+        .as_table()
+        .iter()
+        .map(|(key, _)| key.to_string())
+        .collect();
+    for key in keys {
+        let Some(item) = template.as_table_mut().remove(&key) else {
+            continue;
+        };
         if key == "model_providers" {
-            let providers = ensure_table(base.as_table_mut(), key)?;
+            let providers = ensure_table(base.as_table_mut(), &key)?;
             if let Some(tables) = item.as_table() {
-                for (id, table) in tables.iter() {
-                    providers.insert(id, table.clone());
+                let ids: Vec<String> = tables.iter().map(|(id, _)| id.to_string()).collect();
+                let mut tables = item;
+                for id in ids {
+                    if let Some(table) = tables.as_table_mut().and_then(|tables| tables.remove(&id))
+                    {
+                        providers.insert(&id, table);
+                    }
                 }
             }
         } else {
-            base.as_table_mut().insert(key, item.clone());
+            base.as_table_mut().insert(&key, item);
         }
     }
     Ok(())
@@ -735,38 +752,81 @@ pub(crate) fn build_provider_toml_draft_inner(
 }
 
 pub(crate) fn build_provider_toml_draft_with_origin_inner(
-    mut provider: SavedProvider,
+    provider: SavedProvider,
     config_dir: Option<String>,
     new_provider: bool,
 ) -> Result<String> {
-    if provider.id.trim().is_empty() {
-        provider.id = custom_provider_id(&provider.provider_name);
-    }
     let codex_dir = resolve_codex_dir(config_dir)?;
-    let cfg = config_path(&codex_dir);
-    let saved_template = provider
+    let mut template = parse_saved_template(&provider, &codex_dir)?;
+    let parts =
+        build_provider_toml_draft_parts(provider, &codex_dir, new_provider, template.as_mut())?;
+    normalize_saved_provider(parts.provider)?
+        .toml_config
+        .ok_or_else(|| CodexxError::Config("无法生成供应商 TOML".to_string()))
+}
+
+/// The saved TOML template of a provider, parsed once. Callers that already
+/// parsed it (activation) pass it in so the draft builder does not parse the
+/// same text a second time.
+fn parse_saved_template(provider: &SavedProvider, codex_dir: &Path) -> Result<Option<DocumentMut>> {
+    match provider
         .toml_config
         .as_deref()
         .map(str::trim)
-        .filter(|text| !text.is_empty());
-    let mut doc = match saved_template {
-        Some(text) => {
-            let template = parse_toml_document(&cfg, text)?;
-            let template = crate::failover::direct_document(&codex_dir, &template)?;
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => Ok(Some(parse_toml_document(&config_path(codex_dir), text)?)),
+        None => Ok(None),
+    }
+}
+
+struct ProviderDraftParts {
+    /// Live base document the draft was built on, before the template overlay
+    /// and provider fields were applied. `None` when the template is a
+    /// complete config and no live base was involved.
+    base: Option<DocumentMut>,
+    provider: SavedProvider,
+}
+
+fn build_provider_toml_draft_parts(
+    mut provider: SavedProvider,
+    codex_dir: &Path,
+    new_provider: bool,
+    template: Option<&mut DocumentMut>,
+) -> Result<ProviderDraftParts> {
+    if provider.id.trim().is_empty() {
+        provider.id = custom_provider_id(&provider.provider_name);
+    }
+    let has_template = template.is_some();
+    let mut base = None;
+    let mut doc = match template {
+        Some(template) => {
+            let mut template = crate::failover::direct_document(codex_dir, template)?;
             if is_provider_only_document(&template) {
-                let mut base = provider_config_base_document(&codex_dir)?;
-                overlay_provider_template(&mut base, &template)?;
-                base
+                let mut live = provider_config_base_document(codex_dir)?;
+                // Keep the unmodified live base for callers (activation) that
+                // still need it, instead of making them re-read and re-parse
+                // config.toml.
+                base = Some(live.clone());
+                overlay_provider_template(&mut live, &mut template)?;
+                live
             } else {
                 template
             }
         }
-        None => provider_config_base_document(&codex_dir)?,
+        None => provider_config_base_document(codex_dir)?,
     };
+    if base.is_none() && !has_template {
+        // No template: the draft document itself started as the live base.
+        // Activation needs the pristine base, so snapshot it before the
+        // provider fields below mutate the draft.
+        base = Some(doc.clone());
+    }
     strip_provider_bearer_tokens(&mut doc);
 
-    let provider_id = saved_template
-        .and_then(|_| string_value(&doc, "model_provider"))
+    let provider_id = has_template
+        .then(|| string_value(&doc, "model_provider"))
+        .flatten()
         .filter(|id| {
             doc.get("model_providers")
                 .and_then(|item| item.as_table())
@@ -775,19 +835,15 @@ pub(crate) fn build_provider_toml_draft_with_origin_inner(
                 .is_some()
         })
         .unwrap_or_else(|| "custom".to_string());
-    doc["model_provider"] = value(provider_id.clone());
+    doc["model_provider"] = value(provider_id.as_str());
     doc["model"] = value(provider.model.trim());
     let providers = ensure_table(doc.as_table_mut(), "model_providers")?;
     let table = ensure_table(providers, &provider_id)?;
-    clear_foreign_provider_credentials(
-        table,
-        &provider.base_url,
-        saved_template.is_some() && !new_provider,
-    );
+    clear_foreign_provider_credentials(table, &provider.base_url, has_template && !new_provider);
     super::transport::configure_third_party_transport(
         table,
         &provider.base_url,
-        saved_template.is_some() && !new_provider,
+        has_template && !new_provider,
     );
     table["name"] = value(provider.provider_name.trim());
     table["base_url"] = value(provider.base_url.trim().trim_end_matches('/'));
@@ -795,9 +851,7 @@ pub(crate) fn build_provider_toml_draft_with_origin_inner(
     table["requires_openai_auth"] = value(provider.requires_openai_auth);
     provider.toml_config = Some(doc.to_string().trim_end().to_string());
 
-    normalize_saved_provider(provider)?
-        .toml_config
-        .ok_or_else(|| CodexxError::Config("无法生成供应商 TOML".to_string()))
+    Ok(ProviderDraftParts { base, provider })
 }
 
 pub(super) fn apply_official_config_locked(
@@ -860,8 +914,11 @@ pub(super) fn apply_official_config_with_snapshot_locked(
     Ok((backup_id, applied))
 }
 
-fn applied_config_text(live: &AppliedLiveFiles) -> Result<String> {
-    String::from_utf8(live.new_config.clone())
+/// Borrow the applied config text instead of cloning the whole file and
+/// converting it: callers that need an owned copy for the official snapshot
+/// allocate exactly once, at that boundary.
+fn applied_config_str(live: &AppliedLiveFiles) -> Result<&str> {
+    std::str::from_utf8(&live.new_config)
         .map_err(|error| CodexxError::Config(format!("config.toml 不是有效 UTF-8: {error}")))
 }
 
@@ -934,12 +991,17 @@ where
         "switch-official",
     )?;
     let snapshot = if let Some(candidate) = candidate {
-        let applied_config = applied_config_text(&live)?;
+        let applied_config = applied_config_str(&live)?;
         match update_official_snapshot(&codex_dir, || {
             if let Some(auth) = candidate.auth.as_ref() {
-                save_official_config_snapshot(&codex_dir, Some(applied_config), model, auth)
+                save_official_config_snapshot(
+                    &codex_dir,
+                    Some(applied_config.to_owned()),
+                    model,
+                    auth,
+                )
             } else {
-                mark_official_config_reset(&codex_dir, Some(applied_config), model)
+                mark_official_config_reset(&codex_dir, Some(applied_config.to_owned()), model)
             }
         }) {
             Ok(snapshot) => Some(snapshot),
@@ -1022,11 +1084,11 @@ pub(crate) fn save_official_config_inner(
             LiveAuthAction::Replace(parsed_auth.clone()),
             "save-official",
         )?;
-        let applied_config = applied_config_text(&live)?;
+        let applied_config = applied_config_str(&live)?;
         let snapshot = match update_official_snapshot(&codex_dir, || {
             save_official_config_snapshot(
                 &codex_dir,
-                Some(applied_config),
+                Some(applied_config.to_owned()),
                 effective_model,
                 &parsed_auth,
             )
@@ -1131,10 +1193,10 @@ where
         LiveAuthAction::Remove,
         "reset-official",
     )?;
-    let applied_config = applied_config_text(&live)?;
-    let applied_model = validate_official_config_text(&codex_dir, &applied_config, None)?.1;
+    let applied_config = applied_config_str(&live)?;
+    let applied_model = validate_official_config_text(&codex_dir, applied_config, None)?.1;
     let snapshot = match update_official_snapshot(&codex_dir, || {
-        mark_official_config_reset(&codex_dir, Some(applied_config), applied_model)
+        mark_official_config_reset(&codex_dir, Some(applied_config.to_owned()), applied_model)
     }) {
         Ok(snapshot) => snapshot,
         Err(error) => return rollback_after_failure(error, Some(&live), None),
@@ -1591,24 +1653,34 @@ fn apply_saved_provider_locked(
 }
 
 fn provider_activation_document(saved: &SavedProvider, codex_dir: &Path) -> Result<DocumentMut> {
-    let draft =
-        build_provider_toml_draft_inner(saved.clone(), Some(codex_dir.display().to_string()))?;
-    let target = parse_toml_document(&config_path(codex_dir), &draft)?;
-    let preferences = saved
+    // Parse the saved template once and share it with the draft builder; parse
+    // the live config once and reuse the draft's pristine base copy instead of
+    // reading config.toml a second time. The activation chain used to parse
+    // the template, the live config and the draft string five to six times.
+    let mut template = parse_saved_template(saved, codex_dir)?;
+    let parts =
+        build_provider_toml_draft_parts(saved.clone(), codex_dir, false, template.as_mut())?;
+    let draft_text = normalize_saved_provider(parts.provider)?
         .toml_config
-        .as_deref()
-        .map(|text| parse_toml_document(&config_path(codex_dir), text))
-        .transpose()?
-        .unwrap_or_default();
-    let mut current = provider_config_base_document(codex_dir)?;
+        .ok_or_else(|| CodexxError::Config("供应商配置缺少 model_provider".to_string()))?;
+    let target = parse_toml_document(&config_path(codex_dir), &draft_text)?;
+    let mut current = match parts.base {
+        Some(base) => base,
+        None => provider_config_base_document(codex_dir)?,
+    };
     for key in PROVIDER_MODEL_ROOTS {
         // Privacy is shared, even though legacy thin templates included it.
         if *key == "disable_response_storage" {
             continue;
         }
-        match preferences.get(key) {
+        // Move the preference out of the template instead of cloning it; the
+        // template is not used after activation.
+        match template
+            .as_mut()
+            .and_then(|doc| doc.as_table_mut().remove(key))
+        {
             Some(item) => {
-                current.as_table_mut().insert(key, item.clone());
+                current.as_table_mut().insert(key, item);
             }
             None if *key != "model_catalog_json" => {
                 current.as_table_mut().remove(key);
@@ -1618,10 +1690,10 @@ fn provider_activation_document(saved: &SavedProvider, codex_dir: &Path) -> Resu
     }
     // Model catalogs are finalized by prepare_model_catalog. Its existing rule
     // removes app-owned catalogs while retaining an explicitly supplied user file.
-    current["model"] = value(saved.model.clone());
+    current["model"] = value(saved.model.as_str());
     let provider_id = string_value(&target, "model_provider")
         .ok_or_else(|| CodexxError::Config("供应商配置缺少 model_provider".to_string()))?;
-    current["model_provider"] = value(provider_id.clone());
+    current["model_provider"] = value(provider_id.as_str());
     let table = target
         .get("model_providers")
         .and_then(Item::as_table)
@@ -1637,15 +1709,18 @@ pub(super) fn official_activation_config_text(
     codex_dir: &Path,
     target_text: &str,
 ) -> Result<String> {
-    let target = parse_toml_document(&config_path(codex_dir), target_text)?;
+    let mut target = parse_toml_document(&config_path(codex_dir), target_text)?;
+    // The target document is consumed by the moves below; read the model
+    // first because the root-key loop moves it out of the target.
+    let model = string_value(&target, "model");
     let mut current = provider_config_base_document(codex_dir)?;
     for key in PROVIDER_MODEL_ROOTS {
         if *key == "disable_response_storage" {
             continue;
         }
-        match target.get(key) {
+        match target.as_table_mut().remove(key) {
             Some(item) => {
-                current.as_table_mut().insert(key, item.clone());
+                current.as_table_mut().insert(key, item);
             }
             None if *key != "model_catalog_json" => {
                 current.as_table_mut().remove(key);
@@ -1676,11 +1751,10 @@ pub(super) fn official_activation_config_text(
         "query_params",
     ] {
         current.as_table_mut().remove(key);
-        if let Some(item) = target.get(key) {
-            current.as_table_mut().insert(key, item.clone());
+        if let Some(item) = target.as_table_mut().remove(key) {
+            current.as_table_mut().insert(key, item);
         }
     }
-    let model = string_value(&target, "model");
     Ok(validate_official_config_text(codex_dir, &current.to_string(), model.as_deref())?.0)
 }
 

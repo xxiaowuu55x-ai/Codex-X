@@ -56,6 +56,12 @@ pub(super) struct PendingSqliteUpdate {
     catalog_columns: HashSet<String>,
     counts: SqliteUpdateCounts,
     transaction_open: bool,
+    /// `PRAGMA data_version` read on the observer connection when the
+    /// update was prepared, before the (long) scan. The write transaction
+    /// is only opened at apply time, and only if the database still has
+    /// this version: a concurrent Codex write during the scan aborts the
+    /// sync instead of silently overwriting it.
+    baseline_data_version: i64,
 }
 
 impl PendingSqliteUpdate {
@@ -140,13 +146,12 @@ pub(super) fn prepare_sqlite_updates(
             if !supports_thread_updates && !supports_catalog_updates {
                 continue;
             }
-            conn.execute_batch("BEGIN IMMEDIATE")
-                .map_err(|error| CodexxError::Database(error.to_string()))?;
-            if let Err(error) = create_sqlite_rollback_table(&conn) {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(error);
-            }
-            let observer = match (|| -> Result<Connection> {
+            // Deliberately no `BEGIN IMMEDIATE` here: preparing must not
+            // hold the write lock while the caller runs the full sync
+            // scan, or Codex itself would be blocked by the 5s
+            // busy_timeout for the whole scan. The lock is taken by
+            // `begin_sqlite_updates` at apply time instead.
+            let (observer, baseline_data_version) = match (|| -> Result<(Connection, i64)> {
                 let observer = Connection::open_with_flags(
                     &identity,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -160,14 +165,11 @@ pub(super) fn prepare_sqlite_updates(
                 observer
                     .busy_timeout(Duration::from_secs(5))
                     .map_err(|error| CodexxError::Database(error.to_string()))?;
-                sqlite_data_version(&observer)?;
-                Ok(observer)
+                let baseline_data_version = sqlite_data_version(&observer)?;
+                Ok((observer, baseline_data_version))
             })() {
-                Ok(observer) => observer,
-                Err(error) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(error);
-                }
+                Ok(pair) => pair,
+                Err(error) => return Err(error),
             };
             pending.push(PendingSqliteUpdate {
                 path: identity,
@@ -176,7 +178,8 @@ pub(super) fn prepare_sqlite_updates(
                 thread_columns,
                 catalog_columns,
                 counts: SqliteUpdateCounts::default(),
-                transaction_open: true,
+                transaction_open: false,
+                baseline_data_version,
             });
         }
         Ok(())
@@ -186,6 +189,43 @@ pub(super) fn prepare_sqlite_updates(
         return Err(error);
     }
     Ok(pending)
+}
+
+/// Open the deferred write transactions for the apply stage, after the
+/// scan and the rollout file mutations are done. First verifies, for
+/// every database, that its `data_version` is still the baseline recorded
+/// by [`prepare_sqlite_updates`]; if Codex (or anything else) committed
+/// a write during the scan, the sync aborts here with an error instead
+/// of taking the lock and overwriting the newer state. Only then is
+/// `BEGIN IMMEDIATE` issued and the rollback tables created, so the
+/// write lock is held only for the short apply/commit window.
+pub(super) fn begin_sqlite_updates(pending: &mut [PendingSqliteUpdate]) -> Result<()> {
+    for update in pending.iter() {
+        let current = sqlite_data_version(&update.observer)?;
+        if current != update.baseline_data_version {
+            return Err(CodexxError::Config(format!(
+                "会话数据库已发生变化，已停止同步；请重新检查会话：{}",
+                update.path.display()
+            )));
+        }
+    }
+    for index in 0..pending.len() {
+        let result = (|| -> Result<()> {
+            pending[index]
+                .conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|error| CodexxError::Database(error.to_string()))?;
+            pending[index].transaction_open = true;
+            create_sqlite_rollback_table(&pending[index].conn)
+        })();
+        if let Err(error) = result {
+            let _ = pending[index].conn.execute_batch("ROLLBACK");
+            pending[index].transaction_open = false;
+            rollback_open_transactions(pending);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn apply_sqlite_updates(
@@ -561,6 +601,9 @@ where
         hook(MutationPoint::AfterRolloutMutation)?;
         validate_rollout_classification(rollouts)?;
         validate_rollout_snapshots(&journal.expected_rollout_hashes)?;
+        // The write lock is taken here, at apply time, not before the
+        // scan: see `begin_sqlite_updates` for the TOCTOU check.
+        begin_sqlite_updates(pending_sqlite)?;
         apply_sqlite_updates(
             pending_sqlite,
             rollouts,

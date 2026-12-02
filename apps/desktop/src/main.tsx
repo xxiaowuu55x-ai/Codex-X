@@ -12,11 +12,9 @@ import {
   type SessionSyncStatus,
 } from "./pages/SessionManagementPage";
 import { OverviewPage } from "./pages/OverviewPage";
-import { AboutPage, SettingsPage, TomlConfigPage } from "./pages/UtilityPages";
-import { PromptsPage } from "./pages/PromptsPage";
-import { SkillsMcpPage, type SkillsMcpNoteKind } from "./pages/SkillsMcpPage";
+import type { SkillsMcpNoteKind } from "./pages/SkillsMcpPage";
 import { useProviderBalances } from "./providerBalance";
-import { ProvidersPage, type ProviderCopy, type ProviderRow } from "./pages/ProvidersPage";
+import type { ProviderCopy, ProviderRow } from "./pages/ProvidersPage";
 import { AppShell, type AppTab, type AppTheme } from "./components/AppShell";
 import {
   AppToast,
@@ -75,6 +73,32 @@ import "./styles/ui-primitives.css";
 import "./styles/app-dialogs.css";
 import "./styles/dark-theme.css";
 import "./styles/form-controls.css";
+
+// P2-15: dashboard (OverviewPage) and sessions (SessionManagementPage) stay
+// in the initial bundle so first paint and the most-visited tab never wait
+// on a chunk fetch. Every other tab is split out with React.lazy and fetched
+// on first visit, then cached by the browser. The type-only imports above
+// are erased at compile time and do not pull these modules into the
+// initial bundle. Sessions / Skills & MCP keep their visited-tabs keep-alive
+// behaviour below, so once a lazy chunk is loaded its page stays mounted.
+const ProvidersPage = React.lazy(() =>
+  import("./pages/ProvidersPage").then((module) => ({ default: module.ProvidersPage })),
+);
+const SkillsMcpPage = React.lazy(() =>
+  import("./pages/SkillsMcpPage").then((module) => ({ default: module.SkillsMcpPage })),
+);
+const PromptsPage = React.lazy(() =>
+  import("./pages/PromptsPage").then((module) => ({ default: module.PromptsPage })),
+);
+const AboutPage = React.lazy(() =>
+  import("./pages/UtilityPages").then((module) => ({ default: module.AboutPage })),
+);
+const SettingsPage = React.lazy(() =>
+  import("./pages/UtilityPages").then((module) => ({ default: module.SettingsPage })),
+);
+const TomlConfigPage = React.lazy(() =>
+  import("./pages/UtilityPages").then((module) => ({ default: module.TomlConfigPage })),
+);
 
 type Tab = AppTab;
 
@@ -738,6 +762,16 @@ function CodexStateLoading({ lang, loading }: { lang: Lang; loading: boolean }) 
       <span>{loading
         ? (lang === "zh" ? "正在读取 Codex 配置..." : "Loading Codex configuration...")
         : (lang === "zh" ? "Codex 配置读取失败，请返回概览重试" : "Could not load the Codex configuration. Retry from Overview.")}</span>
+    </section>
+  );
+}
+
+// P2-15: shown while a lazy tab chunk is being fetched on first visit.
+function PageLoadingFallback({ lang }: { lang: Lang }) {
+  return (
+    <section className="cx-state-loading" role="status" aria-live="polite">
+      <Loader2 className="spin" size={22} aria-hidden="true" />
+      <span>{lang === "zh" ? "正在加载页面..." : "Loading page..."}</span>
     </section>
   );
 }
@@ -3521,6 +3555,7 @@ function App() {
             )}
 
             {state && tab === "provider" && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <ProvidersPage
                 lang={lang}
                 copy={getProviderPageCopy(lang)}
@@ -3692,6 +3727,7 @@ function App() {
                 }}
                 onSaveProvider={saveProviderConfig}
               />
+              </React.Suspense>
             )}
 
             {state && (tab === "sessions" || visitedTabs.has("sessions")) && (
@@ -3747,6 +3783,7 @@ function App() {
             )}
 
             {state && (tab === "skillsMcp" || visitedTabs.has("skillsMcp")) && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <SkillsMcpPage
                 lang={lang}
                 state={skillsMcpState}
@@ -3768,9 +3805,11 @@ function App() {
                 noteBusyKey={skillsMcpNoteBusy}
                 onSaveNote={saveSkillsMcpNote}
               />
+              </React.Suspense>
             )}
 
             {state && tab === "instruction" && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <PromptsPage
                 lang={lang}
                 instructionMode={instructionMode}
@@ -3842,9 +3881,11 @@ function App() {
                 }))}
                 onSavePrompt={savePromptOnly}
               />
+              </React.Suspense>
             )}
 
             {state && tab === "toml" && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <TomlConfigPage
                 eyebrow="~/.codex/config.toml"
                 title={t.toml.title}
@@ -3853,9 +3894,11 @@ function App() {
                 isLoaded={state.configExists}
                 preview={<TomlPreview text={state.configText || t.toml.missingText} />}
               />
+              </React.Suspense>
             )}
 
             {tab === "about" && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <AboutPage
                 copy={{
                   eyebrow: "About",
@@ -3898,9 +3941,11 @@ function App() {
                 onCheckUpdate={() => void checkForUpdates()}
                 onOpenReleases={() => openExternalUrl(releaseInfo.htmlUrl)}
               />
+              </React.Suspense>
             )}
 
             {tab === "settings" && (
+              <React.Suspense fallback={<PageLoadingFallback lang={lang} />}>
               <SettingsPage
                 lang={lang}
                 configDir={configDir}
@@ -3961,6 +4006,7 @@ function App() {
                 onRestartCodex={restartCodexDesktop}
                 onRecheck={openConfigurationChecks}
               />
+              </React.Suspense>
             )}
       </PageTransition>
     </AppShell>

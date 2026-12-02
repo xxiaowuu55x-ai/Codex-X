@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,11 +119,25 @@ struct Configuration {
 }
 
 struct Shared {
-    listener: Mutex<Option<TcpListener>>,
-    configuration: RwLock<Configuration>,
+    // The configuration is a single Arc swapped atomically by configure():
+    // a request clones the Arc (cheap) instead of cloning every route,
+    // api_key, header and model set on every request.
+    configuration: RwLock<Arc<Configuration>>,
+    // Snapshot of the live circuit breakers, rebuilt only by configure().
+    // A request clones this Arc instead of rebuilding a HashMap from the
+    // statistics on every request. The breakers themselves are shared with
+    // Statistics.health, so breaker state is never forked.
+    breakers: RwLock<Arc<HashMap<String, Arc<CircuitBreaker>>>>,
+    // Accepted connections queued by the single acceptor thread for workers.
+    connection_rx: Mutex<mpsc::Receiver<TcpStream>>,
     statistics: Mutex<Statistics>,
     selection_callback: Mutex<Option<SelectionCallback>>,
     stopped: AtomicBool,
+    // Set once the acceptor thread exists; shutdown() waits for it to exit
+    // so the listener socket (and its port) is really released before
+    // shutdown() returns, as the old synchronous listener drop did.
+    acceptor_started: AtomicBool,
+    acceptor_exited: AtomicBool,
     address: IpAddr,
     port: u16,
     token: String,
@@ -161,9 +175,9 @@ impl ProxyHandle {
         let listener = TcpListener::bind(SocketAddr::new(address, port)).map_err(|_| {
             CodexxError::Config("本地路由无法启动，监听地址无效或端口已被占用".into())
         })?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| CodexxError::Config("无法初始化本地路由".into()))?;
+        // Blocking accept: a single acceptor thread owns the listener and
+        // hands connections to the worker queue. The old design had every
+        // worker polling a non-blocking listener and sleeping 20ms when idle.
         let port = listener
             .local_addr()
             .map_err(|_| CodexxError::Config("无法读取本地路由端口".into()))?
@@ -176,16 +190,27 @@ impl ProxyHandle {
                 .collect(),
             ..Statistics::default()
         };
+        let breakers: Arc<HashMap<String, Arc<CircuitBreaker>>> = Arc::new(
+            statistics
+                .health
+                .iter()
+                .map(|(id, health)| (id.clone(), health.breaker.clone()))
+                .collect(),
+        );
+        let (connection_tx, connection_rx) = mpsc::channel::<TcpStream>();
         let shared = Arc::new(Shared {
-            listener: Mutex::new(Some(listener)),
-            configuration: RwLock::new(Configuration {
+            configuration: RwLock::new(Arc::new(Configuration {
                 routes,
                 options,
                 revision: 1,
-            }),
+            })),
+            breakers: RwLock::new(breakers),
+            connection_rx: Mutex::new(connection_rx),
             statistics: Mutex::new(statistics),
             selection_callback: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            acceptor_started: AtomicBool::new(false),
+            acceptor_exited: AtomicBool::new(false),
             address,
             port,
             token,
@@ -196,6 +221,21 @@ impl ProxyHandle {
             timeout_override: Mutex::new(None),
         });
         let handle = Self { shared };
+        {
+            let shared = Arc::clone(&handle.shared);
+            if thread::Builder::new()
+                .name("codex-x-routing-accept".into())
+                .spawn(move || acceptor(shared, listener, connection_tx))
+                .is_err()
+            {
+                handle.shutdown();
+                return Err(CodexxError::Config("本地路由无法创建监听线程".into()));
+            }
+            handle
+                .shared
+                .acceptor_started
+                .store(true, Ordering::Release);
+        }
         for index in 0..WORKER_COUNT {
             let shared = Arc::clone(&handle.shared);
             if thread::Builder::new()
@@ -256,7 +296,7 @@ impl ProxyHandle {
 
     fn configure_locked(
         &self,
-        current: &mut Configuration,
+        current: &mut Arc<Configuration>,
         routes: Vec<ProxyRoute>,
         options: ProxyOptions,
     ) -> Result<()> {
@@ -279,9 +319,28 @@ impl ProxyHandle {
                     .update_config(CircuitBreakerConfig::from(&options.tuning));
             }
         }
-        current.routes = routes;
-        current.options = options;
-        current.revision = current.revision.saturating_add(1);
+        // Atomically swap in the new snapshot and its breaker map together.
+        // In-flight requests keep the Arc they already hold; their breaker
+        // and last_status updates are still applied to the shared Health
+        // entries, and are only surfaced while the same transport is live.
+        let revision = current.revision.saturating_add(1);
+        let breakers: Arc<HashMap<String, Arc<CircuitBreaker>>> = Arc::new(
+            statistics
+                .health
+                .iter()
+                .map(|(id, health)| (id.clone(), health.breaker.clone()))
+                .collect(),
+        );
+        *current = Arc::new(Configuration {
+            routes,
+            options,
+            revision,
+        });
+        *self
+            .shared
+            .breakers
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = breakers;
         Ok(())
     }
 
@@ -335,8 +394,33 @@ impl ProxyHandle {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.shared.stopped.store(true, Ordering::Release);
-        drop(lock(&self.shared.listener).take());
+        // Idempotent: Drop and explicit callers both shut down.
+        if self.shared.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Wake the blocking acceptor with a loopback connection. It checks
+        // `stopped` after accept and exits without dispatching, dropping the
+        // queue sender so workers blocked on recv() exit as well.
+        for target in [
+            SocketAddr::new(self.shared.address, self.shared.port),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.shared.port),
+        ] {
+            if TcpStream::connect_timeout(&target, Duration::from_millis(200)).is_ok() {
+                break;
+            }
+        }
+        // Wait for the acceptor to actually exit (bounded): only then has
+        // the listener socket been dropped and the port freed. Without this
+        // a caller that immediately rebinds the same port can see EADDRINUSE.
+        if self.shared.acceptor_started.load(Ordering::Acquire) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.shared.acceptor_exited.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -458,25 +542,58 @@ impl Drop for InFlight {
     }
 }
 
-fn worker(shared: Arc<Shared>) {
-    while !shared.stopped.load(Ordering::Acquire) {
-        let connection = {
-            let listener = lock(&shared.listener);
-            let Some(listener) = listener.as_ref() else {
-                return;
-            };
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    lock(&shared.statistics).in_flight += 1;
-                    Some(stream)
+fn acceptor(shared: Arc<Shared>, listener: TcpListener, sender: mpsc::Sender<TcpStream>) {
+    // Signal shutdown() once this thread exits (and the listener is dropped).
+    struct AcceptorDone(Arc<Shared>);
+    impl Drop for AcceptorDone {
+        fn drop(&mut self) {
+            self.0.acceptor_exited.store(true, Ordering::Release);
+        }
+    }
+    let _done = AcceptorDone(Arc::clone(&shared));
+    // The only thread that calls accept(), blocking. No polling, no sleep.
+    loop {
+        if shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shared.stopped.load(Ordering::Acquire) {
+                    return;
                 }
-                Err(_) => None,
+                if sender.send(stream).is_err() {
+                    return;
+                }
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shared.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                // Transient accept failure (e.g. fd exhaustion): back off
+                // briefly instead of spinning on the listener.
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn worker(shared: Arc<Shared>) {
+    loop {
+        // Block on the queue; the Mutex only serialises recv(), it is
+        // released before the connection is handled.
+        let stream = {
+            let receiver = lock(&shared.connection_rx);
+            receiver.recv()
         };
-        let Some(stream) = connection else {
-            thread::sleep(Duration::from_millis(20));
-            continue;
+        let Ok(stream) = stream else {
+            // Queue closed: the acceptor has exited (shutdown).
+            return;
         };
+        if shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        lock(&shared.statistics).in_flight += 1;
         let _in_flight = InFlight(Arc::clone(&shared));
         if stream.set_nonblocking(false).is_err()
             || stream.set_read_timeout(Some(CLIENT_IDLE_TIMEOUT)).is_err()
@@ -1458,13 +1575,29 @@ fn buffered_response(mut response: UpstreamResponse) -> io::Result<BufferedRespo
     })
 }
 
+/// Cheap byte scan for a literal needle. Used to skip a full JSON parse
+/// when the marker strings a check depends on cannot possibly be present.
+fn bytes_contain(bytes: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && bytes.len() >= needle.len()
+        && bytes.windows(needle.len()).any(|window| window == needle)
+}
+
 fn bridge_buffered(
     mut response: BufferedResponse,
     route: &ProxyRoute,
     prepared: &protocol::PreparedRequest,
 ) -> io::Result<BufferedResponse> {
     if route.protocol == UpstreamApi::Responses {
+        // Native protocol: the bytes are forwarded as-is. A failure check
+        // needs a Value parse, but response_failure can only be true when
+        // one of these literals occurs in the JSON text (or an escaped
+        // string is present, in which case fall back to the parse).
         if response.status < 300
+            && (bytes_contain(&response.bytes, b"error")
+                || bytes_contain(&response.bytes, b"failed")
+                || bytes_contain(&response.bytes, b"cancelled")
+                || bytes_contain(&response.bytes, b"\\u"))
             && serde_json::from_slice::<Value>(&response.bytes)
                 .ok()
                 .as_ref()
@@ -1519,6 +1652,14 @@ fn bridge_nonstream_sse(
         .lines()
         .rev()
         .filter_map(|line| line.strip_prefix("data: "))
+        // Only a terminal event can match; skip parsing every other SSE
+        // data line as JSON. (Escaped strings fall back to the parse.)
+        .filter(|data| {
+            data.contains("response.completed")
+                || data.contains("response.incomplete")
+                || data.contains("response.failed")
+                || data.contains("\\u")
+        })
         .filter_map(|data| serde_json::from_str::<Value>(data).ok())
         .find(|v| {
             matches!(
@@ -1697,20 +1838,20 @@ fn fail_request(shared: &Shared) {
 }
 
 fn handle_request(mut request: Request, shared: &Arc<Shared>) {
+    // Cheap Arc clones: the configuration snapshot and the breaker map are
+    // shared, never deep-copied per request. configure() swaps both Arcs.
     let (config, breakers) = {
         let config = shared
             .configuration
             .read()
-            .unwrap_or_else(|error| error.into_inner());
-        let stats = lock(&shared.statistics);
-        (
-            config.clone(),
-            stats
-                .health
-                .iter()
-                .map(|(id, health)| (id.clone(), health.breaker.clone()))
-                .collect::<HashMap<_, _>>(),
-        )
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let breakers = shared
+            .breakers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        (config, breakers)
     };
     let official_auth = match authorize(&request, shared, &config) {
         Ok(auth) => auth,
@@ -1815,13 +1956,31 @@ fn handle_request(mut request: Request, shared: &Arc<Shared>) {
         {
             // Only explicit default aliases may follow a supplier's own
             // default. Preserve manually selected models and opaque state.
+            // Only the model field is rewritten; a native Responses route
+            // then forwards the rewritten bytes without another Value
+            // round-trip through protocol::prepare.
             let mut body: Value = serde_json::from_slice(&data.bytes).expect("validated request");
             body["model"] = json!(route.default_model);
-            protocol::prepare(
-                route.protocol,
-                &serde_json::to_vec(&body).expect("JSON value"),
-                data.suffix == "responses/compact",
-            )
+            let bytes = serde_json::to_vec(&body).expect("JSON value");
+            if route.protocol == UpstreamApi::Responses {
+                Ok(protocol::PreparedRequest {
+                    bytes,
+                    context: protocol::ToolContext::default(),
+                    model: route.default_model.clone(),
+                })
+            } else {
+                protocol::prepare(route.protocol, &bytes, data.suffix == "responses/compact")
+            }
+        } else if route.protocol == UpstreamApi::Responses {
+            // No conversion needed: forward the request bytes request_data
+            // already validated, without parsing them into a Value and
+            // re-serialising them in protocol::prepare. Model/stream were
+            // already extracted once by request_data.
+            Ok(protocol::PreparedRequest {
+                bytes: data.bytes.clone(),
+                context: protocol::ToolContext::default(),
+                model: data.model.clone().unwrap_or_default(),
+            })
         } else {
             protocol::prepare(
                 route.protocol,

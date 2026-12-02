@@ -28,11 +28,25 @@ pub(crate) fn ensure_crypto_provider() {
 
 pub(crate) fn remote_client() -> Result<reqwest::blocking::Client> {
     ensure_crypto_provider();
-    reqwest::blocking::Client::builder()
-        .timeout(REMOTE_TIMEOUT)
-        .user_agent(REMOTE_USER_AGENT)
-        .build()
-        .map_err(|_| CodexxError::Config("网络客户端初始化失败".to_string()))
+    // One process-wide client: building a client per call threw away the
+    // connection pool and forced a fresh TLS handshake on every request.
+    // The client is Clone (internally Arc-based), so callers share the pool.
+    // Proxy settings are read from the environment when the client is first
+    // built; a later environment change is only picked up after a restart.
+    // The build result is cached too: a builder failure is deterministic,
+    // so retrying it on every call would only repeat the same error.
+    static CLIENT: OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+        OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(REMOTE_TIMEOUT)
+                .user_agent(REMOTE_USER_AGENT)
+                .build()
+                .map_err(|_| "网络客户端初始化失败".to_string())
+        })
+        .clone()
+        .map_err(CodexxError::Config)
 }
 
 pub(crate) fn remote_request_error(
@@ -50,8 +64,8 @@ pub(crate) fn remote_request_error(
 }
 
 fn fetch_remote_text(source: &RemoteSource<'_>) -> Result<String> {
-    // A fresh client picks up proxy changes made while the app is running. Reqwest's
-    // system proxy resolver also handles proxy environment variables and NO_PROXY.
+    // The shared client reuses its connection pool. Reqwest's system proxy
+    // resolver handles proxy environment variables and NO_PROXY at build time.
     let client = remote_client()?;
     let mut request = client.get(source.url);
     if let Some(accept) = source.accept {

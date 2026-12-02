@@ -7,8 +7,10 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,7 +50,7 @@ impl UsageTotals {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageDay {
     date: String,
@@ -56,7 +58,7 @@ pub(crate) struct UsageDay {
     totals: UsageTotals,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageModel {
     model: String,
@@ -64,7 +66,7 @@ pub(crate) struct UsageModel {
     totals: UsageTotals,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageSession {
     id: String,
@@ -76,7 +78,7 @@ pub(crate) struct UsageSession {
     totals: UsageTotals,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageCoverage {
     scanned_files: usize,
@@ -86,7 +88,7 @@ pub(crate) struct UsageCoverage {
     truncated: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageStatistics {
     totals: UsageTotals,
@@ -728,6 +730,152 @@ struct DirectoryCache {
     // Keep the last usable result visible until its replacement is complete.
     force_remaining: BTreeSet<PathBuf>,
     force_staging: HashMap<PathBuf, CachedFile>,
+    /// Bumped whenever a refresh changes the parsed file set, so memoized
+    /// aggregates can tell a fresh cache from a stale one without re-scanning.
+    generation: u64,
+    /// Thread identities from the session databases, keyed by a cheap
+    /// stat-only fingerprint of the database files (path + length + mtime,
+    /// plus `-wal`/`-shm` sidecars and the config that selects the sqlite
+    /// home). A hit skips re-discovery and re-opening every database.
+    identities: Option<CachedIdentities>,
+    /// Last aggregate result for one (range, model, generation, coverage,
+    /// day, timezone) combination. Titles are re-resolved on every hit, so a
+    /// renamed chat still updates even when the token logs are unchanged.
+    aggregate_memo: Option<AggregateMemo>,
+}
+
+/// Fingerprint entry for one session-database file: path, length, mtime.
+type IdentityStamp = (PathBuf, u64, Option<SystemTime>);
+
+struct CachedIdentities {
+    fingerprint: Vec<IdentityStamp>,
+    identities: HashMap<String, crate::sessions::UsageThreadIdentity>,
+}
+
+struct AggregateMemo {
+    generation: u64,
+    range: String,
+    model: Option<String>,
+    coverage_signature: u64,
+    identity_fingerprint: Vec<IdentityStamp>,
+    today: NaiveDate,
+    timezone: String,
+    // Titles are intentionally NOT resolved in this snapshot: chat titles
+    // come from the session databases and can change (rename/delete) without
+    // any log file changing, so they are re-resolved from the databases on
+    // every return (memo hit or miss) instead of being memoized.
+    statistics: UsageStatistics,
+}
+
+fn coverage_signature(coverage: &UsageCoverage) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    coverage.scanned_files.hash(&mut hasher);
+    coverage.skipped_files.hash(&mut hasher);
+    coverage.truncated.hash(&mut hasher);
+    coverage.warnings.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn is_sqlite_identity_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if name.ends_with("-wal") || name.ends_with("-shm") {
+        return true;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "db" | "sqlite" | "sqlite3"
+            )
+        })
+}
+
+fn expand_configured_sqlite_home(codex_dir: &Path, value: &str) -> PathBuf {
+    let trimmed = value.trim();
+    if trimmed == "~" {
+        return crate::paths::home_dir().unwrap_or_else(|_| codex_dir.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return crate::paths::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|_| PathBuf::from(trimmed));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        codex_dir.join(path)
+    }
+}
+
+/// Stat-only fingerprint of every database `usage_thread_identities` could
+/// read: the codex root, `sqlite/`, and a configured `sqlite_home`, plus the
+/// config file itself (a `sqlite_home` change must invalidate the cache even
+/// when no database file changed). No database is opened here.
+fn sqlite_identity_fingerprint(codex_dir: &Path) -> Vec<IdentityStamp> {
+    let mut roots = vec![codex_dir.to_path_buf(), codex_dir.join("sqlite")];
+    if let Ok(text) = fs::read_to_string(crate::config_path(codex_dir)) {
+        if let Ok(doc) = text.parse::<toml_edit::DocumentMut>() {
+            if let Some(home) = crate::string_value(&doc, "sqlite_home") {
+                roots.push(expand_configured_sqlite_home(codex_dir, &home));
+            }
+        }
+    }
+    let mut stamps: Vec<IdentityStamp> = Vec::new();
+    // The config file selects the sqlite home; its own stamp is part of the key.
+    if let Ok(metadata) = fs::symlink_metadata(crate::config_path(codex_dir)) {
+        stamps.push((
+            crate::config_path(codex_dir),
+            metadata.len(),
+            metadata.modified().ok(),
+        ));
+    }
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_sqlite_identity_file(&path) {
+                continue;
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&path) {
+                if metadata.is_file() {
+                    stamps.push((path, metadata.len(), metadata.modified().ok()));
+                }
+            }
+        }
+    }
+    stamps.sort();
+    stamps.dedup();
+    stamps
+}
+
+/// Thread identities for this cache, reusing the previous discovery when no
+/// session database changed. The caller passes the fingerprint it already
+/// computed for the aggregate memo key so the stat-only walk is not repeated.
+/// The returned map is a clone: the cached copy stays valid for the next
+/// aggregate call.
+fn cached_thread_identities(
+    cache: &mut DirectoryCache,
+    codex_dir: &Path,
+    fingerprint: Vec<IdentityStamp>,
+) -> HashMap<String, crate::sessions::UsageThreadIdentity> {
+    if let Some(cached) = cache.identities.as_ref() {
+        if cached.fingerprint == fingerprint {
+            return cached.identities.clone();
+        }
+    }
+    let identities = crate::sessions::usage_thread_identities(codex_dir);
+    cache.identities = Some(CachedIdentities {
+        fingerprint,
+        identities: identities.clone(),
+    });
+    identities
 }
 
 fn caches() -> &'static Mutex<HashMap<String, Arc<Mutex<DirectoryCache>>>> {
@@ -1668,7 +1816,7 @@ fn midnight<T: TimeZone>(timezone: &T, date: NaiveDate) -> Option<DateTime<T>> {
 }
 
 fn aggregate<T: TimeZone>(
-    cache: &DirectoryCache,
+    cache: &mut DirectoryCache,
     mut coverage: UsageCoverage,
     codex_dir: &Path,
     range: &str,
@@ -1691,12 +1839,37 @@ where
     };
     let timezone = now.timezone();
     let today = now.date_naive();
+    let timezone_name = format!("UTC{}", now.format("%:z"));
+    let range_end = now.with_timezone(&Utc);
+    // A repeat aggregate over an unchanged cache, range, model and refresh
+    // coverage is a pure re-read: return the memoized result with only the
+    // timestamps and the (cheap, rename-sensitive) recent titles refreshed.
+    // The coverage signature covers the refresh output; the generation covers
+    // the parsed file set, so a changed log can never hit a stale memo.
+    let coverage_sig = coverage_signature(&coverage);
+    let identity_fingerprint = sqlite_identity_fingerprint(codex_dir);
+    if let Some(memo) = cache.aggregate_memo.as_ref() {
+        if memo.generation == cache.generation
+            && memo.range == range
+            && memo.model.as_deref() == model
+            && memo.coverage_signature == coverage_sig
+            && memo.today == today
+            && memo.timezone == timezone_name
+            && memo.identity_fingerprint == identity_fingerprint
+        {
+            let mut statistics = memo.statistics.clone();
+            statistics.range_end = range_end.to_rfc3339();
+            statistics.refreshed_at = Utc::now().to_rfc3339();
+            resolve_recent_titles(codex_dir, &mut statistics.sessions);
+            return Ok(statistics);
+        }
+    }
     let start_date = days_back.map(|days| today - Duration::days(days));
     let range_start = start_date
         .and_then(|date| midnight(&timezone, date))
         .map(|time| time.with_timezone(&Utc));
-    let range_end = now.with_timezone(&Utc);
-    let indexed_identities = crate::sessions::usage_thread_identities(codex_dir);
+    let indexed_identities =
+        cached_thread_identities(cache, codex_dir, identity_fingerprint.clone());
     let sessions = combine_files(cache, &mut coverage, &indexed_identities);
     let identities = conversation_identities(&sessions, indexed_identities);
     let mut total = Bucket::default();
@@ -1858,19 +2031,7 @@ where
             .then_with(|| a.id.cmp(&b.id))
     });
     recent_sessions.truncate(MAX_RECENT_SESSIONS);
-    // Resolve only the displayed rows. Read the same title source as session
-    // management each time so renamed chats update even if token logs are cached.
-    let recent_ids = recent_sessions
-        .iter()
-        .map(|session| session.id.clone())
-        .collect::<Vec<_>>();
-    let titles = crate::sessions::session_titles_by_id(codex_dir, &recent_ids);
-    for session in &mut recent_sessions {
-        if let Some(title) = titles.get(&session.id) {
-            session.title.clone_from(title);
-        }
-    }
-    Ok(UsageStatistics {
+    let mut statistics = UsageStatistics {
         totals: total.totals,
         days: days
             .into_iter()
@@ -1886,24 +2047,80 @@ where
         range_start: range_start.map(|time| time.to_rfc3339()),
         range_end: range_end.to_rfc3339(),
         refreshed_at: Utc::now().to_rfc3339(),
-        timezone: format!("UTC{}", now.format("%:z")),
+        timezone: timezone_name.clone(),
         source_directories: ["sessions", "archived_sessions"]
             .iter()
             .map(|name| codex_dir.join(name).display().to_string())
             .collect(),
-    })
+    };
+    // Store the memo BEFORE resolving chat titles (see AggregateMemo): the
+    // stored snapshot keeps the log-derived titles, and the fresh titles are
+    // overlaid on every return, so a rename or a deleted title is reflected
+    // even on a memo hit.
+    cache.aggregate_memo = Some(AggregateMemo {
+        generation: cache.generation,
+        range: range.to_string(),
+        model: model.map(str::to_string),
+        coverage_signature: coverage_sig,
+        identity_fingerprint,
+        today,
+        timezone: timezone_name,
+        statistics: statistics.clone(),
+    });
+    // Resolve only the displayed rows. Read the same title source as session
+    // management each time so renamed chats update even if token logs are cached.
+    resolve_recent_titles(codex_dir, &mut statistics.sessions);
+    Ok(statistics)
+}
+
+/// Overlays the current chat titles from the session databases onto the
+/// displayed rows. Only titles that still exist are applied, so a deleted
+/// title falls back to the log-derived title already in the row.
+fn resolve_recent_titles(codex_dir: &Path, sessions: &mut [UsageSession]) {
+    let recent_ids = sessions
+        .iter()
+        .map(|session| session.id.clone())
+        .collect::<Vec<_>>();
+    let titles = crate::sessions::session_titles_by_id(codex_dir, &recent_ids);
+    for session in sessions {
+        if let Some(title) = titles.get(&session.id) {
+            session.title.clone_from(title);
+        }
+    }
 }
 
 fn refresh_cache(cache: &mut DirectoryCache, codex_dir: &Path, force: bool) -> UsageCoverage {
     refresh_cache_with_budget(cache, codex_dir, force, MAX_SCAN_BYTES)
 }
 
-fn refresh_cache_with_budget(
-    cache: &mut DirectoryCache,
-    codex_dir: &Path,
-    force: bool,
-    mut budget: u64,
-) -> UsageCoverage {
+/// One file that needs (re-)parsing. `previous` is the incremental resume
+/// state taken out of the cache by the plan phase; it is restored verbatim if
+/// the scan budget runs out before this job is attempted.
+struct RefreshJob {
+    path: PathBuf,
+    previous: Option<CachedFile>,
+    verifying: bool,
+}
+
+struct RefreshOutcome {
+    path: PathBuf,
+    verifying: bool,
+    result: Result<CachedFile>,
+}
+
+struct RefreshPlan {
+    jobs: Vec<RefreshJob>,
+    coverage: UsageCoverage,
+    /// Whether the plan phase itself removed parsed files (deleted logs).
+    changed: bool,
+}
+
+/// Decide, under the cache lock, which files need parsing. Only metadata
+/// reads happen here; the actual log parsing runs outside the lock (see
+/// `parse_refresh_jobs`), so a slow disk cannot block other readers of the
+/// cache. The incremental resume state is taken out of the cache with each
+/// job and restored by `finish_refresh` when the budget runs out.
+fn plan_refresh(cache: &mut DirectoryCache, codex_dir: &Path, force: bool) -> RefreshPlan {
     let mut coverage = UsageCoverage::default();
     let mut files = Vec::new();
     for directory in ["sessions", "archived_sessions"] {
@@ -1926,9 +2143,11 @@ fn refresh_cache_with_budget(
     });
     files.sort();
     let present: HashSet<_> = files.iter().cloned().collect();
+    let files_before = cache.files.len();
     cache.files.retain(|path, _| present.contains(path));
     cache.force_remaining.retain(|path| present.contains(path));
     cache.force_staging.retain(|path, _| present.contains(path));
+    let changed = cache.files.len() != files_before;
     if force && cache.force_remaining.is_empty() {
         cache.force_remaining.extend(files.iter().cloned());
     }
@@ -1948,7 +2167,7 @@ fn refresh_cache_with_budget(
     ordered.extend(cache.force_remaining.iter().cloned());
     ordered.extend(files);
     let mut seen = HashSet::new();
-    let mut retained_cached_results = false;
+    let mut jobs = Vec::new();
     for path in ordered.into_iter().filter(|path| seen.insert(path.clone())) {
         let verifying = cache.force_remaining.contains(&path);
         if !verifying
@@ -1965,38 +2184,126 @@ fn refresh_cache_with_budget(
         {
             continue;
         }
-        if budget == 0 {
-            coverage.truncated = true;
-            retained_cached_results |= cache.files.contains_key(&path);
-            continue;
-        }
-        let old = if verifying {
+        let previous = if verifying {
             // Only staging from this verification round may resume. A new
             // forced verification reads from byte zero, including on append.
             cache.force_staging.remove(&path)
         } else {
             cache.files.remove(&path)
         };
-        match parse_file(&path, old, false, &mut budget) {
+        jobs.push(RefreshJob {
+            path,
+            previous,
+            verifying,
+        });
+    }
+    RefreshPlan {
+        jobs,
+        coverage,
+        changed,
+    }
+}
+
+/// Parse the planned jobs without holding the cache lock. Stops when the scan
+/// budget is exhausted; the remaining jobs are returned unattempted so their
+/// previous cache entries can be restored verbatim.
+fn parse_refresh_jobs(
+    jobs: Vec<RefreshJob>,
+    budget: &mut u64,
+) -> (Vec<RefreshOutcome>, Vec<RefreshJob>) {
+    let mut outcomes = Vec::new();
+    let mut unattempted = Vec::new();
+    for job in jobs {
+        if *budget == 0 {
+            unattempted.push(job);
+            continue;
+        }
+        let result = parse_file(&job.path, job.previous, false, budget);
+        outcomes.push(RefreshOutcome {
+            path: job.path,
+            verifying: job.verifying,
+            result,
+        });
+    }
+    (outcomes, unattempted)
+}
+
+/// A parsed entry only replaces the cached one when the cached entry is
+/// absent, identical, or older. A concurrent refresh may have merged a newer
+/// parse while this one was running outside the lock; never regress it.
+fn should_replace_cached(current: Option<&CachedFile>, entry: &CachedFile) -> bool {
+    match current {
+        None => true,
+        Some(current) => {
+            current.stamp == entry.stamp
+                || current
+                    .stamp
+                    .modified
+                    .zip(entry.stamp.modified)
+                    .is_some_and(|(old, new)| new >= old)
+        }
+    }
+}
+
+/// Merge parse outcomes back into the cache under the lock, restoring the
+/// resume state of jobs the budget did not reach. Any merged change bumps
+/// the cache generation so memoized aggregates are invalidated.
+fn finish_refresh(
+    cache: &mut DirectoryCache,
+    mut coverage: UsageCoverage,
+    mut changed: bool,
+    outcomes: Vec<RefreshOutcome>,
+    unattempted: Vec<RefreshJob>,
+) -> UsageCoverage {
+    let mut retained_cached_results = false;
+    for outcome in outcomes {
+        match outcome.result {
             Ok(entry) => {
-                if verifying && !entry.complete {
-                    retained_cached_results |= cache.files.contains_key(&path);
-                    cache.force_staging.insert(path, entry);
+                if outcome.verifying && !entry.complete {
+                    retained_cached_results |= cache.files.contains_key(&outcome.path);
+                    if should_replace_cached(cache.force_staging.get(&outcome.path), &entry) {
+                        cache.force_staging.insert(outcome.path, entry);
+                    }
                     coverage.truncated = true;
                 } else {
-                    cache.force_remaining.remove(&path);
-                    cache.files.insert(path, entry);
+                    cache.force_remaining.remove(&outcome.path);
+                    if should_replace_cached(cache.files.get(&outcome.path), &entry) {
+                        cache.files.insert(outcome.path, entry);
+                    }
+                    changed = true;
                 }
             }
             Err(_) => {
-                cache.force_remaining.remove(&path);
+                cache.force_remaining.remove(&outcome.path);
                 coverage.skipped_files += 1;
-                retained_cached_results |= verifying && cache.files.contains_key(&path);
-                coverage.warnings.push(if is_compressed_log(&path) {
+                retained_cached_results |=
+                    outcome.verifying && cache.files.contains_key(&outcome.path);
+                coverage.warnings.push(if is_compressed_log(&outcome.path) {
                     "部分压缩会话文件无法完整读取或解压，统计可能不完整。".into()
                 } else {
                     "部分会话文件无法读取，统计可能不完整。".into()
                 });
+                changed = true;
+            }
+        }
+    }
+    for job in unattempted {
+        // The scan budget ran out before this file was attempted, so the
+        // refresh is truncated and its previous result stays visible.
+        coverage.truncated = true;
+        // The plan phase took the resume state out of the cache; put it back
+        // untouched when the budget never reached this file.
+        if job.verifying {
+            retained_cached_results |= cache.files.contains_key(&job.path);
+            if let Some(previous) = job.previous {
+                if should_replace_cached(cache.force_staging.get(&job.path), &previous) {
+                    cache.force_staging.insert(job.path, previous);
+                }
+            }
+        } else if let Some(previous) = job.previous {
+            retained_cached_results = true;
+            if should_replace_cached(cache.files.get(&job.path), &previous) {
+                cache.files.insert(job.path, previous);
             }
         }
     }
@@ -2007,7 +2314,25 @@ fn refresh_cache_with_budget(
             "部分文件尚未完成复核，已保留其上次成功读取的缓存用量；再次刷新将继续本轮扫描。".into(),
         );
     }
+    if changed {
+        cache.generation = cache.generation.wrapping_add(1);
+    }
     coverage
+}
+
+fn refresh_cache_with_budget(
+    cache: &mut DirectoryCache,
+    codex_dir: &Path,
+    force: bool,
+    mut budget: u64,
+) -> UsageCoverage {
+    let RefreshPlan {
+        jobs,
+        coverage,
+        changed,
+    } = plan_refresh(cache, codex_dir, force);
+    let (outcomes, unattempted) = parse_refresh_jobs(jobs, &mut budget);
+    finish_refresh(cache, coverage, changed, outcomes, unattempted)
 }
 
 pub(crate) fn get_usage_statistics_inner(
@@ -2028,12 +2353,44 @@ pub(crate) fn get_usage_statistics_inner(
         }
         Arc::clone(caches.entry(scope).or_default())
     };
+    let force = force_refresh.unwrap_or(false);
+    if force {
+        // A forced verification round mutates its staging state file by file;
+        // keep the whole round under the lock so two rounds cannot interleave.
+        let mut cache = cache
+            .lock()
+            .map_err(|_| CodexxError::Config("用量缓存不可用".into()))?;
+        let coverage = refresh_cache(&mut cache, &codex_dir, true);
+        return aggregate(
+            &mut cache,
+            coverage,
+            &codex_dir,
+            range.as_deref().unwrap_or("7d"),
+            nonempty(model).as_deref(),
+            Local::now(),
+        );
+    }
+    // Ordinary refresh: plan under the lock, parse the changed logs without
+    // holding it, then merge under the lock. Repeat calls with unchanged logs
+    // plan zero jobs and hit the aggregate memo below.
+    let RefreshPlan {
+        jobs,
+        coverage,
+        changed,
+    } = {
+        let mut cache = cache
+            .lock()
+            .map_err(|_| CodexxError::Config("用量缓存不可用".into()))?;
+        plan_refresh(&mut cache, &codex_dir, false)
+    };
+    let mut budget = MAX_SCAN_BYTES;
+    let (outcomes, unattempted) = parse_refresh_jobs(jobs, &mut budget);
     let mut cache = cache
         .lock()
         .map_err(|_| CodexxError::Config("用量缓存不可用".into()))?;
-    let coverage = refresh_cache(&mut cache, &codex_dir, force_refresh.unwrap_or(false));
+    let coverage = finish_refresh(&mut cache, coverage, changed, outcomes, unattempted);
     aggregate(
-        &cache,
+        &mut cache,
         coverage,
         &codex_dir,
         range.as_deref().unwrap_or("7d"),
@@ -2096,7 +2453,7 @@ mod tests {
 
         fn stats_with_budget(&mut self, force: bool, budget: u64) -> UsageStatistics {
             let coverage = refresh_cache_with_budget(&mut self.cache, &self.dir, force, budget);
-            aggregate(&self.cache, coverage, &self.dir, "all", None, now()).unwrap()
+            aggregate(&mut self.cache, coverage, &self.dir, "all", None, now()).unwrap()
         }
 
         fn stats_at(
@@ -2107,7 +2464,7 @@ mod tests {
             now: DateTime<FixedOffset>,
         ) -> UsageStatistics {
             let coverage = refresh_cache(&mut self.cache, &self.dir, force);
-            aggregate(&self.cache, coverage, &self.dir, range, model, now).unwrap()
+            aggregate(&mut self.cache, coverage, &self.dir, range, model, now).unwrap()
         }
     }
 
@@ -3361,6 +3718,33 @@ mod tests {
         let json = serde_json::to_string(&stats).unwrap();
         assert!(!json.contains("PRIVATE TEXT"));
         assert!(!json.contains("user_instructions"));
+    }
+
+    #[test]
+    fn repeat_stats_reuse_memo_and_append_invalidates_it() {
+        let mut fixture = Fixture::new();
+        let path = fixture.write(
+            "sessions/one.jsonl",
+            &[
+                meta("one", "2026-09-08T01:00:00Z", None),
+                context("gpt-5.4"),
+                total("2026-09-08T01:00:01Z", 100, 10),
+            ],
+        );
+        let first = fixture.stats("all", None);
+        assert_eq!(first.totals.total_tokens, 110);
+        // Unchanged logs: the second call is served from the aggregate memo.
+        let second = fixture.stats("all", None);
+        assert_eq!(second.totals.total_tokens, 110);
+        assert_eq!(second.coverage, first.coverage);
+        assert!(fixture.cache.aggregate_memo.is_some());
+        // Appending a record changes the file stamp, bumps the generation and
+        // invalidates the memo, so the new tokens are counted exactly once.
+        // Token totals are cumulative snapshots, so the appended snapshot
+        // must be higher than the previous one (100/10 -> 150/15 = 165).
+        fixture.append(&path, &[total("2026-09-08T01:00:02Z", 150, 15)]);
+        let third = fixture.stats("all", None);
+        assert_eq!(third.totals.total_tokens, 165);
     }
 
     #[test]

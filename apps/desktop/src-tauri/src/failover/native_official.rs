@@ -8,10 +8,12 @@ use crate::providers::document_is_official;
 use crate::providers::official_profiles::{list_official_profiles_inner, selected_profile_id};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use toml_edit::DocumentMut;
 
 const CHATGPT_BASE: &str = "https://chatgpt.com/backend-api/codex";
@@ -20,6 +22,21 @@ const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUTH_BYTES: usize = 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_TOKEN_BYTES: usize = 32 * 1024;
+
+/// One verified model catalog, cached by (path, mtime, len). Only catalogs
+/// that passed every ownership/digest check are cached, and only under the
+/// exact file name their digest produced.
+struct CatalogCacheEntry {
+    modified: SystemTime,
+    len: u64,
+    file_name: String,
+    value: Arc<Value>,
+}
+
+fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CatalogCacheEntry>> {
+    static CATALOG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CatalogCacheEntry>>> = OnceLock::new();
+    CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OfficialRouteSpec {
@@ -287,6 +304,32 @@ pub(crate) fn native_models(spec: &OfficialRouteSpec) -> Result<Value> {
     {
         return Ok(json!({"models":[]}));
     }
+    // Cache lookup before re-reading the file: every no-model official
+    // request used to re-read the catalog, re-parse the JSON and re-hash
+    // it. The (path, mtime, len) key plus the digest-derived file name
+    // means a tampered or replaced file can never serve a stale entry.
+    // The cache is bounded (16 entries); catalog files are
+    // content-addressed, so old entries are dropped wholesale at the bound.
+    let metadata = fs::metadata(&path).ok();
+    let (modified, len) = metadata
+        .as_ref()
+        .map_or((SystemTime::UNIX_EPOCH, 0), |metadata| {
+            (
+                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                metadata.len(),
+            )
+        });
+    if metadata.is_some() {
+        if let Some(entry) = catalog_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&path)
+        {
+            if entry.modified == modified && entry.len == len && entry.file_name == name {
+                return Ok((*entry.value).clone());
+            }
+        }
+    }
     let Ok(bytes) = read_bounded(&path, MAX_CATALOG_BYTES, false) else {
         return Ok(json!({"models":[]}));
     };
@@ -304,6 +347,23 @@ pub(crate) fn native_models(spec: &OfficialRouteSpec) -> Result<Value> {
         || format!("{:x}.json", digest.finalize()) != name
     {
         return Ok(json!({"models":[]}));
+    }
+    if metadata.is_some() {
+        let mut cache = catalog_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_owned(),
+            CatalogCacheEntry {
+                modified,
+                len,
+                file_name: name.to_owned(),
+                value: Arc::new(value.clone()),
+            },
+        );
     }
     Ok(value)
 }

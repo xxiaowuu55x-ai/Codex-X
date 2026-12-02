@@ -413,17 +413,32 @@ fn download_repo_skill_hashes(
     use sha2::{Digest, Sha256};
     const MAX_ZIP_BYTES: u64 = 100 * 1024 * 1024;
     let url = format!("https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip");
-    let agent = ureq::AgentBuilder::new()
+    // Production HTTP is reqwest-only: ureq remains solely as a
+    // dev-dependency for the failover proxy test client. This download
+    // previously used ureq; reqwest is what the rest of the app (including
+    // the prompt-catalog fetch from GitHub) already uses. Behaviour notes:
+    // reqwest honours the system/proxy environment, which ureq's default
+    // agent did not, and reqwest's send() does not error on non-2xx, so
+    // the status is checked explicitly to keep ureq's failure behaviour.
+    crate::remote::ensure_crypto_provider();
+    let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(18))
-        .build();
-    let response = agent
-        .get(&url)
-        .set("User-Agent", "Codex-X")
-        .call()
+        .user_agent("Codex-X")
+        .build()
         .map_err(|e| format!("下载 {owner}/{repo}@{branch} 失败: {e}"))?;
+    let response = client
+        .get(&url)
+        .send()
+        .map_err(|e| format!("下载 {owner}/{repo}@{branch} 失败: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "下载 {owner}/{repo}@{branch} 失败: HTTP {}",
+            status.as_u16()
+        ));
+    }
     let mut bytes = Vec::new();
     response
-        .into_reader()
         .take(MAX_ZIP_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取 {owner}/{repo}@{branch} ZIP 失败: {e}"))?;
